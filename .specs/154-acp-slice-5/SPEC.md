@@ -36,7 +36,10 @@ Out of scope (and where it goes instead):
 
 - **A3 (version probe).** The installed `codex-acp`, resolved from `PATH`,
   passes Deck's version probe at or above the Codex manifest floor, with the
-  manifest's display name and `args: []`. Offline sibling: the same check
+  manifest's display name and `args: []`. The probe runs standalone, without
+  the agent working directory or the Codex environment allowlist; the probe
+  inside a configured launch is exercised by the A5 and A1 live starts.
+  Offline sibling: the same check
   against a fixture executable on a fixture `PATH` that prints
   `codex-acp 2.8.0`. The floor is read from the manifest, never a literal.
 - **A4 (signed out).** A Codex ACP session started through the registry with
@@ -99,20 +102,25 @@ Live cases inherit the operator's environment and override only
 real tmux server (`listWindows` returns no windows) and remove their temporary
 Deck homes in `finally`. Harness turns have a 30 second deadline.
 
+The live cases sit in the Vitest tree behind these flags, following the
+slice 4 A1 precedent, so unset both live flags before running `pnpm test`.
+
 ### Live send cap
 
 Live runs are capped at 12 sends in total, approved by the operator for this
 slice. Every prompt or message to a real agent counts as one send, including
-cancelled and signed-out ones, and a start that fails before its prompt is
-counted as one if a prompt was intended. Planned use is 9: A3 and A5 none, A4
+cancelled and signed-out ones. A start that fails without sending a prompt
+is not counted. Planned use is 9: A3 and A5 none, A4
 one, A6 three, the A8 walkthrough four and the coexisting Base agent one.
 Retries may use only the remaining three. The running count is kept in the
 receipt.
 
-A ledger file under the user's cache directory enforces the cap: the test
-helper counts its lines before each send and refuses the send once 12 are
-recorded. This is best effort across concurrent runs. Deleting the file
-resets the count. The receipt stays the human record.
+A ledger file under the user's cache directory enforces the cap for harness
+sends only (A1, A4 and A6): the test helper counts its lines before each send
+and refuses the send once 12 are recorded. This is best effort across
+concurrent runs. Deleting the file resets the count. The walkthrough and Base
+sends are not counted by the helper, so the operator adds one ledger line per
+manual send before making it. The receipt stays the human record.
 
 ## Evidence limits
 
@@ -184,6 +192,11 @@ with a disposable test agent and a separate Base agent on the same machine.
 - A4 live may show that the adapter reports sign-in failure only during a
   prompt. Deck maps the error at session setup only, so that would be a
   failed check to fix in its own pull request.
+- A6 cancels after a fixed delay. Poll until the cancelled turn shows output
+  before cancelling, so the cancel always lands on a running turn.
+- Docs: reconcile the "out of `pnpm test`" wording in `AGENTS.md` and
+  `docs/testing-and-evals.md` with the flag-gated live cases in the Vitest
+  tree.
 
 ## Log
 
