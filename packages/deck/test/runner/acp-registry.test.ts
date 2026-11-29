@@ -929,4 +929,45 @@ rl.on("line", (line) => {
       expect(reg.canResume(agent)).toBe(false);
     },
   );
+
+  it("A7 (offline): a fresh start issues a new session ID while Resume returns the saved one", async () => {
+    const fixture = new URL("../fixtures/acp-agent.mjs", import.meta.url);
+    const counter = join(root, "launch-count");
+    // Each non-version launch takes the next counter value as its session ID.
+    const script = `#!${process.execPath}
+import { existsSync, readFileSync, writeFileSync, writeSync } from "node:fs";
+if (process.argv.includes("--version")) {
+  writeSync(1, "fixture 2.6.0\\n");
+} else {
+  const counter = ${JSON.stringify(counter)};
+  const n = (existsSync(counter) ? Number(readFileSync(counter, "utf8")) : 0) + 1;
+  writeFileSync(counter, String(n));
+  process.argv[2] = JSON.stringify({ sessionId: \`fixture-session-\${n}\`, capabilities: { loadSession: true } });
+  await import(${JSON.stringify(fixture.href)});
+}
+`;
+    const bin = join(root, "bin");
+    mkdirSync(bin);
+    writeFileSync(join(bin, "agy"), script, { mode: 0o755 });
+    const reg = new AcpRunnerRegistry({ ...env, PATH: bin }, { listWindows: () => [] });
+
+    const first = await reg.start(agent);
+    const id1 = first.activeSessionId;
+    expect(await first.prompt("first")).toBe("completed");
+    await reg.stop(agent);
+    expect(reg.lastSessionId(agent)).toBe(id1);
+    expect(reg.canResume(agent)).toBe(true);
+
+    const fresh = await reg.start(agent);
+    const id2 = fresh.activeSessionId;
+    expect(id2).not.toBe(id1);
+    expect(await fresh.prompt("second")).toBe("completed");
+    await reg.stop(agent);
+
+    const resumed = await reg.start(agent, { resume: true });
+    const launches = Number(readFileSync(counter, "utf8"));
+    expect(resumed.activeSessionId).toBe(id2);
+    expect(resumed.activeSessionId).not.toBe(`fixture-session-${launches}`);
+    await reg.stop(agent);
+  });
 });
