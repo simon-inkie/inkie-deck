@@ -2,8 +2,9 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
+import { live, spend } from "./live-gate.js";
 
-it.skipIf(process.env["DECK_LIVE_CODEX_ACP"] !== "1")(
+it.skipIf(!live("DECK_LIVE_CODEX_ACP"))(
   "resumes the saved Codex session through the installed ACP adapter",
   async () => {
     const { AcpRunnerRegistry } = await import("../../app/lib/runner/acp-registry.server.js");
@@ -27,6 +28,7 @@ it.skipIf(process.env["DECK_LIVE_CODEX_ACP"] !== "1")(
       // A completed turn gives the backend a session history to persist.
       let deadline: ReturnType<typeof setTimeout> | undefined;
       try {
+        spend("A1");
         const outcome = await Promise.race([
           initial.prompt("Reply with OK. Do not use tools or read files."),
           new Promise<never>((_, reject) => {
@@ -60,7 +62,7 @@ import { codexAcp1Manifest, compareSemver } from "../../app/lib/runner/acp-manif
 import { probeAgyVersion, resolveAcpExecutable } from "../../app/lib/runner/acp-manifest.server.js";
 import type { AcpRunnerRegistry as Registry } from "../../app/lib/runner/acp-registry.server.js";
 
-const liveCodex = process.env["DECK_LIVE_CODEX_ACP"];
+const liveCodex = live("DECK_LIVE_CODEX_ACP");
 const signedOutPrompt = "Reply with OK. Do not use tools or read files.";
 
 // A fixture bin whose codex-acp answers --version and otherwise runs the ACP fixture with `script`.
@@ -104,7 +106,11 @@ async function checkVersionProbe(env: NodeJS.ProcessEnv): Promise<void> {
 }
 
 // Returns whether a prompt was sent and whether the outcome was inconclusive (the adapter still authenticated).
-async function checkSignedOut(env: NodeJS.ProcessEnv, root: string): Promise<{ prompted: boolean; inconclusive: boolean }> {
+async function checkSignedOut(
+  env: NodeJS.ProcessEnv,
+  root: string,
+  beforeSend?: () => void,
+): Promise<{ prompted: boolean; inconclusive: boolean }> {
   const agent = "codex-signed-out-check";
   codexHome(root, agent);
   const registry = await newRegistry(env, root);
@@ -120,6 +126,7 @@ async function checkSignedOut(env: NodeJS.ProcessEnv, root: string): Promise<{ p
     const authRequired = session?.authRequired || (status !== undefined && "authRequired" in status && status.authRequired);
     if (session && !authRequired) {
       prompted = true;
+      beforeSend?.();
       let deadline: ReturnType<typeof setTimeout> | undefined;
       try {
         const outcome = await Promise.race([
@@ -188,7 +195,7 @@ it("A3 (offline): a fixture codex-acp passes the version probe at the manifest f
   }
 });
 
-it.skipIf(liveCodex !== "1")("A3 (live): the installed codex-acp passes the version probe at the manifest floor", async () => {
+it.skipIf(!liveCodex)("A3 (live): the installed codex-acp passes the version probe at the manifest floor", async () => {
   await checkVersionProbe(liveEnv());
 });
 
@@ -202,12 +209,12 @@ it("A4 (offline): a signed-out adapter yields auth.required with the Codex sign-
   }
 });
 
-it.skipIf(liveCodex !== "1")("A4 (live): an empty CODEX_HOME yields auth.required with the Codex sign-in hint", async (ctx) => {
+it.skipIf(!liveCodex)("A4 (live): an empty CODEX_HOME yields auth.required with the Codex sign-in hint", async (ctx) => {
   const root = mkdtempSync(join(tmpdir(), "deck-codex-a4-live-"));
   try {
     const codexStore = join(root, "codex-home");
     mkdirSync(codexStore);
-    const result = await checkSignedOut({ ...process.env, CODEX_HOME: codexStore }, root);
+    const result = await checkSignedOut({ ...process.env, CODEX_HOME: codexStore }, root, () => spend("A4"));
     console.warn(`A4 (live): prompts sent: ${result.prompted ? 1 : 0}`);
     if (result.inconclusive) {
       console.warn("A4 (live): inconclusive, the adapter authenticated without CODEX_HOME (likely a keyring login).");
@@ -228,7 +235,7 @@ it("A5 (offline): the Codex session process has no OpenAI or Codex API key", asy
   }
 });
 
-it.skipIf(liveCodex !== "1")("A5 (live): the Codex session process has no OpenAI or Codex API key", async (ctx) => {
+it.skipIf(!liveCodex)("A5 (live): the Codex session process has no OpenAI or Codex API key", async (ctx) => {
   skipUnlessLinux(ctx);
   const root = mkdtempSync(join(tmpdir(), "deck-codex-a5-live-"));
   try {

@@ -109,6 +109,11 @@ one, A6 three, the A8 walkthrough four and the coexisting Base agent one.
 Retries may use only the remaining three. The running count is kept in the
 receipt.
 
+A ledger file under the user's cache directory enforces the cap: the test
+helper counts its lines before each send and refuses the send once 12 are
+recorded. This is best effort across concurrent runs. Deleting the file
+resets the count. The receipt stays the human record.
+
 ## Evidence limits
 
 - The session PID is the process Deck spawns. For a launcher that starts a
@@ -125,6 +130,7 @@ receipt.
   at setup, not during a prompt.
 - A keyring login can authenticate despite an empty `CODEX_HOME`; A4 then
   records inconclusive.
+- A6 is a smoke: cancel settles the cancelled turn and the other session stays running; it does not test two in-flight turns.
 
 ## RECEIPT
 

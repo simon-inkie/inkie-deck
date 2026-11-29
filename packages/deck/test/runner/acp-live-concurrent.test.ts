@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { afterEach, expect, it } from "vitest";
 import { hasCode } from "../../app/lib/runner/lock.server.js";
+import { live, spend } from "./live-gate.js";
 
 const TURN_DEADLINE_MS = 30_000;
 
@@ -35,8 +36,8 @@ afterEach(() => {
   }
 });
 
-it.skipIf(process.env["DECK_LIVE_CODEX_ACP"] !== "1" || process.env["DECK_LIVE_AGY_ACP"] !== "1")(
-  "A6 (live): Codex and Antigravity homes run concurrently, cancel and stop independently",
+it.skipIf(!live("DECK_LIVE_CODEX_ACP") || !live("DECK_LIVE_AGY_ACP"))(
+  "A6 (live smoke): Codex and Antigravity homes run concurrently, cancel and stop independently",
   async () => {
     const { AcpRunnerRegistry } = await import("../../app/lib/runner/acp-registry.server.js");
     const root = mkdtempSync(join(tmpdir(), "deck-live-concurrent-"));
@@ -52,6 +53,7 @@ it.skipIf(process.env["DECK_LIVE_CODEX_ACP"] !== "1" || process.env["DECK_LIVE_A
     // Every prompt to a real agent counts against the live send cap, including one that throws.
     let sends = 0;
     const send = (session: { prompt(text: string): Promise<string> }, text: string) => {
+      spend("A6");
       sends += 1;
       return session.prompt(text);
     };
@@ -79,6 +81,8 @@ it.skipIf(process.env["DECK_LIVE_CODEX_ACP"] !== "1" || process.env["DECK_LIVE_A
       expect(registry.status(agyAgent)?.state).toBe("running");
 
       await registry.stop(codexAgent);
+      expect(registry.status(codexAgent)?.state).toBe("stopped");
+      expect(registry.status(agyAgent)?.state).toBe("running");
       await registry.shutdown({ permanent: false });
       expect(registry.status(agyAgent)?.state).toBe("stopped");
       expect(registry.status(codexAgent)?.state).toBe("stopped");
