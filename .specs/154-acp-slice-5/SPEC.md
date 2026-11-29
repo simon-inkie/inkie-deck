@@ -1,0 +1,171 @@
+# #154 ACP slice 5 | Live adapter matrix close-out
+
+- Issue #154 (epic, stays open)
+- Branch `154-acp-slice-5-live-matrix`
+- Started 2026-11-29
+
+## TL;DR
+
+Close out the unrun rows of the live adapter matrix from the
+[slice 3 SPEC](../154-acp-slice-3/SPEC.md#manual-live-verification) and the
+[slice 2 walkthrough](../154-acp-slice-2/SPEC.md#step-7-maintainer-live-agy-walkthrough)
+with opt-in live tests, an offline sibling for each, a synthetic negative
+control for the slice 4 Resume proof, and a receipt. This slice is test and
+receipt work only: it changes no product code. The scope is proposed as a
+fifth ACP slice; the roadmap does not define one.
+
+## Scope
+
+In scope:
+- Version probe, signed-out sign-in instruction and key isolation for Codex
+  ACP (A3, A4, A5), each with a live case and an offline sibling in
+  `packages/deck/test/runner/codex-acp-live.test.ts`.
+- A live concurrent Codex and Antigravity check (A6) in a new
+  `packages/deck/test/runner/acp-live-concurrent.test.ts`.
+- A synthetic negative control for Resume identity (A7) in
+  `packages/deck/test/runner/acp-registry.test.ts`.
+- The receipt, including the operator walkthrough rows (A8).
+
+Out of scope (and where it goes instead):
+- Product code changes. A failed live check is recorded here against its
+  command and version, then fixed in its own pull request.
+- The live Flows runtime adapter, which needs its own SPEC.
+- Bundling or installing adapters: Deck resolves them from `PATH`.
+
+## Verification contract
+
+- **A3 (version probe).** The installed `codex-acp`, resolved from `PATH`,
+  passes Deck's version probe at or above the Codex manifest floor, with the
+  manifest's display name and `args: []`. Offline sibling: the same check
+  against a fixture executable on a fixture `PATH` that prints
+  `codex-acp 2.8.0`. The floor is read from the manifest, never a literal.
+- **A4 (signed out).** A Codex ACP session started through the registry with
+  an empty temporary `CODEX_HOME` yields `auth.required` carrying the Codex
+  sign-in instruction (`codex login`). If the adapter reports nothing at start,
+  the check sends exactly one prompt. If a keyring login still authenticates,
+  the result is inconclusive and is reported as skipped, never as a pass.
+  Offline sibling: the same registry path with a fixture adapter that answers
+  `initialize` with error `-32000`.
+- **A5 (key isolation).** With sentinel `OPENAI_API_KEY` and `CODEX_API_KEY`
+  set in the environment handed to the registry, the session process started
+  for a Codex home has neither key in its environment, read from
+  `/proc/<pid>/environ`. Offline sibling: the same check against a fixture
+  adapter. Linux only; elsewhere the case skips with a reason.
+- **A6 (concurrent sessions).** A Codex home and an Antigravity home start
+  concurrently, each completes one bounded prompt, the Codex prompt is
+  cancelled independently, and both stop. After shutdown no `.runner.lock`
+  remains and no process group is alive. The offline equivalent is the
+  existing concurrent case in `acp-registry.test.ts`.
+- **A7 (negative control).** A fixture adapter that issues a new session ID
+  on each fresh start shows that a second fresh start does not reuse the
+  saved ID, while explicit Resume returns the saved ID. This makes the
+  slice 4 equality assertion meaningful.
+- **A8 (operator receipt).** Each operator walkthrough row below is recorded
+  with date, adapter version and result, or marked PENDING with a reason.
+  Slice 3 rows for advertised resume support and resuming a saved session
+  are ticked by reference to the
+  [slice 4 receipt](../154-acp-slice-4/SPEC.md#receipt), not rerun.
+
+## Test plan
+
+Offline first, from the repository root, with both live gates unset and a
+fixture `tmux` on `PATH` that prints an empty window list:
+
+```sh
+env -u DECK_LIVE_CODEX_ACP -u DECK_LIVE_AGY_ACP PATH="$FIXTURE_BIN:$PATH" \
+  pnpm -C packages/deck exec vitest run test/runner/
+```
+
+Only the live cases may skip. Live cases are opt-in:
+
+| Variable | Enables |
+| --- | --- |
+| `DECK_LIVE_CODEX_ACP=1` | A3, A4 and A5 live cases, and the slice 4 A1 case |
+| `DECK_LIVE_CODEX_ACP=1` and `DECK_LIVE_AGY_ACP=1` | A6 |
+
+Live run, after operator approval, on Linux with the signed-in test accounts
+and both adapters on `PATH`. Every case name carries its criterion ID, so
+`-t` selects the new cases without repeating A1:
+
+```sh
+codex-acp --version
+agy --version
+DECK_LIVE_CODEX_ACP=1 pnpm -C packages/deck exec vitest run test/runner/codex-acp-live.test.ts -t "A3|A4|A5"
+DECK_LIVE_CODEX_ACP=1 DECK_LIVE_AGY_ACP=1 pnpm -C packages/deck exec vitest run test/runner/acp-live-concurrent.test.ts
+```
+
+Live cases inherit the operator's environment and override only
+`AGENTS_HOME`, `MC_ACP_RUNNER` and, for A4, `CODEX_HOME`. They never use the
+real tmux server (`listWindows` returns no windows) and remove their temporary
+Deck homes in `finally`. Harness turns have a 30 second deadline.
+
+### Live send cap
+
+Live runs are capped at 12 sends in total, approved by the operator for this
+slice. Every prompt or message to a real agent counts as one send, including
+cancelled and signed-out ones, and a start that fails before its prompt is
+counted as one if a prompt was intended. Planned use is 9: A3 and A5 none, A4
+one, A6 three, the A8 walkthrough four and the coexisting Base agent one.
+Retries may use only the remaining three. The running count is kept in the
+receipt.
+
+## Evidence limits
+
+- The session PID is the process Deck spawns. For a launcher that starts a
+  separate backend, A5 inspects the launcher's environment, not the
+  backend's. The backend inherits from the launcher, so a key absent from the
+  launcher is absent from the backend, but a key the launcher adds itself is
+  not observed.
+- The custom extension half of the slice 3 row "Confirm custom extensions fail
+  safely and API keys are not inherited" needs a real adapter to emit an
+  unknown extension, which cannot be triggered on demand. It stays open. The
+  synthetic case in `acp-registry.test.ts` covers the Deck side only.
+- A4 depends on the adapter reporting sign-in failure as error `-32000` or an
+  "authentication required" message at session setup. Deck maps that error
+  at setup, not during a prompt.
+- A keyring login can authenticate despite an empty `CODEX_HOME`; A4 then
+  records inconclusive.
+
+## RECEIPT
+
+Append, for each observed host run, the date, tested SHA, platform (OS and
+architecture), exact command, result and sends used. Include the observed
+adapter version for live evidence. Keep credentials, account details, session
+IDs, host paths and raw logs out of the receipt.
+
+| Date | Tested SHA | Platform | Command | Result | Sends (running total) |
+| --- | --- | --- | --- | --- | --- |
+
+## Operator walkthrough (A8)
+
+From the [slice 2 walkthrough](../154-acp-slice-2/SPEC.md#step-7-maintainer-live-agy-walkthrough),
+with a disposable test agent and a separate Base agent on the same machine.
+
+| Row | Date | Adapter version | Result |
+| --- | --- | --- | --- |
+| Start the test agent over ACP from its thread | | | PENDING |
+| Distinctive prompt and reply shown in the thread | | | PENDING |
+| Permission card approved, action proceeds | | | PENDING |
+| Permission card denied, action declined | | | PENDING |
+| Stop | | | PENDING |
+| Restart Deck, Resume last session, context kept | | | PENDING |
+| Base fallback after removing `.runner` | | | PENDING |
+| Separate Base agent still runs and receives an inbox message | | | PENDING |
+| Codex quota windows and reset times match source data | | | PENDING |
+| Stale, disabled and Azure quota displays | | | PENDING |
+| Advertised resume support (slice 3) | 2026-11-28 | codex-acp 2.8.0 | Ticked by reference to the slice 4 receipt |
+| Resume a saved session (slice 3) | 2026-11-28 | codex-acp 2.8.0 | Ticked by reference to the slice 4 receipt |
+
+## Follow-ups
+
+Anything found but deliberately not done here, each with an issue link once
+filed.
+
+## Log
+
+### 2026-11-29: branch and SPEC
+- What changed: started the branch from `origin/main` and wrote this SPEC
+  with the verification contract, test plan, send cap and an empty receipt.
+- Why: the live matrix rows from slices 2 and 3 were never run.
+- Supersedes: nothing, additive.
+- Commits: (this commit)
