@@ -135,6 +135,20 @@ IDs, host paths and raw logs out of the receipt.
 
 | Date | Tested SHA | Platform | Command | Result | Sends (running total) |
 | --- | --- | --- | --- | --- | --- |
+| 2026-11-29 | fe9dfd7 | Linux x64, WSL2, Node 22.23.2 | `env -u DECK_LIVE_CODEX_ACP -u DECK_LIVE_AGY_ACP PATH="$FIXTURE_BIN:$PATH" pnpm -C packages/deck exec vitest run test/runner/` | Offline gate passed: 153 passed, 8 skipped. The skips are the five live cases (A1, A3, A4, A5, A6) and three existing tmux runner contract cases that also skip on `main` | 0 (0) |
+| 2026-11-29 | fe9dfd7 | Linux x64, WSL2 | `codex-acp --version` | Not run. `@agentclientprotocol/codex-acp` is not installed on the verification host, so A3, A4 and A5 live and A6 stay open. Installing it was outside this run's approval | 0 (0) |
+| 2026-11-29 | fe9dfd7 | Linux x64, WSL2 | `agy --version` | 1.5.18. No `agy` live case ran: A6 needs both adapters, and the A8 rows need an operator | 0 (0) |
+
+Proof by breakage, each run offline with the live gates unset and reverted
+by the exact inverse edit:
+
+| Criterion | Mutation | Observed |
+| --- | --- | --- |
+| A3 | Codex manifest `semverFloor` set to `99.0.0` | A3 offline failed |
+| A4 | Registry stops passing `authHint` to the session | A4 offline failed: the card carried the Antigravity hint |
+| A5 | `OPENAI_API_KEY` added to the Codex environment allowlist | A5 offline failed: the key was in the session environment |
+| A6 | Shutdown skips the last active session | The existing concurrent registry case failed at its status assertion, before the lock file assertions |
+| A7 | Registry launches with no saved session ID on Resume | A7 failed: Resume returned a new session ID |
 
 ## Operator walkthrough (A8)
 
@@ -143,23 +157,27 @@ with a disposable test agent and a separate Base agent on the same machine.
 
 | Row | Date | Adapter version | Result |
 | --- | --- | --- | --- |
-| Start the test agent over ACP from its thread | | | PENDING |
-| Distinctive prompt and reply shown in the thread | | | PENDING |
-| Permission card approved, action proceeds | | | PENDING |
-| Permission card denied, action declined | | | PENDING |
-| Stop | | | PENDING |
-| Restart Deck, Resume last session, context kept | | | PENDING |
-| Base fallback after removing `.runner` | | | PENDING |
-| Separate Base agent still runs and receives an inbox message | | | PENDING |
-| Codex quota windows and reset times match source data | | | PENDING |
-| Stale, disabled and Azure quota displays | | | PENDING |
+| Start the test agent over ACP from its thread | | | PENDING: needs an operator in the Deck UI |
+| Distinctive prompt and reply shown in the thread | | | PENDING: needs an operator in the Deck UI |
+| Permission card approved, action proceeds | | | PENDING: Deck never grants a permission itself, so an operator must answer the card |
+| Permission card denied, action declined | | | PENDING: as above |
+| Stop | | | PENDING: needs an operator in the Deck UI |
+| Restart Deck, Resume last session, context kept | | | PENDING: needs an operator to restart Deck |
+| Base fallback after removing `.runner` | | | PENDING: starts an agent in the real tmux session, needs operator approval and a disposable Base agent |
+| Separate Base agent still runs and receives an inbox message | | | PENDING: wakes a real Base agent, needs operator approval |
+| Codex quota windows and reset times match source data | | | PENDING: needs quota telemetry enabled in the Codex configuration, which this run did not change |
+| Stale, disabled and Azure quota displays | | | PENDING: as above |
 | Advertised resume support (slice 3) | 2026-11-28 | codex-acp 2.8.0 | Ticked by reference to the slice 4 receipt |
 | Resume a saved session (slice 3) | 2026-11-28 | codex-acp 2.8.0 | Ticked by reference to the slice 4 receipt |
 
 ## Follow-ups
 
-Anything found but deliberately not done here, each with an issue link once
-filed.
+- Install `@agentclientprotocol/codex-acp` on the verification host, then run
+  the A3, A4, A5 and A6 live commands above within the remaining send cap.
+- The A8 operator walkthrough rows, with a disposable test agent.
+- A4 live may show that the adapter reports sign-in failure only during a
+  prompt. Deck maps the error at session setup only, so that would be a
+  failed check to fix in its own pull request.
 
 ## Log
 
@@ -168,4 +186,13 @@ filed.
   with the verification contract, test plan, send cap and an empty receipt.
 - Why: the live matrix rows from slices 2 and 3 were never run.
 - Supersedes: nothing, additive.
-- Commits: (this commit)
+- Commits: 6aa3f00
+
+### 2026-11-29: tests, offline gate and receipt
+- What changed: added the A3, A4 and A5 live cases and offline siblings, the
+  A6 live concurrent case and the A7 negative control; recorded the offline
+  gate, the proof by breakage and the live rows not run.
+- Why: the offline siblings and the negative control are the deterministic
+  half of the contract; the live half waits for the Codex adapter on the host.
+- Supersedes: nothing, additive. Gate 2 stays open until the live rows run.
+- Commits: fe9dfd7 (tests), this commit (receipt). Live sends used: 0 of 12.
