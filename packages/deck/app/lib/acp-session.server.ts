@@ -48,6 +48,7 @@ type Options = RecordOptions & {
   maxLineBytes?: number;
   violationLimit?: number;
   cancelMs?: number;
+  startupTimeoutMs?: number;
   sessionMarker?: string;
   resumeSessionId?: string;
   signal?: AbortSignal;
@@ -94,6 +95,7 @@ const MAX_TRACKED_REQUEST_IDS = 256;
 const MAX_UNKNOWN_REQUEST_CARDS = 16;
 // Major 4: Structured-only quota/limit classification (never match free-text error messages).
 const STRUCTURED_LIMIT_CODES = new Set(["rate_limit_exceeded", "quota_exhausted", "usage_exhausted"]);
+const CODEX_LIMIT_ERROR_INFO = new Set(["usagelimitexceeded", "ratelimitexceeded"]);
 const KNOWN_SESSION_UPDATES = new Set([
   "agent_message_chunk",
   "user_message_chunk",
@@ -147,6 +149,9 @@ function isLimitError(error: unknown): boolean {
     if (typeof error.data.reason === "string" && STRUCTURED_LIMIT_CODES.has(error.data.reason.toLowerCase())) {
       return true;
     }
+    if (typeof error.data.codexErrorInfo === "string" && CODEX_LIMIT_ERROR_INFO.has(error.data.codexErrorInfo.toLowerCase())) {
+      return true;
+    }
   }
   return false;
 }
@@ -195,6 +200,7 @@ export class AcpSession {
   private readonly tools = new Map<string, { key: string; view: ToolView }>();
   private unknownRequestCards = 0;
   private readonly cancelMs: number;
+  private readonly startupTimeoutMs: number;
   private readonly violationLimit: number;
   private readonly framer: LineFramer;
   private current: State = { kind: "starting" };
@@ -215,6 +221,7 @@ export class AcpSession {
   private resumeRejectedFlag = false;
   private negotiatedFlag = false;
   private unsupportedReasonText?: string;
+  private failureReasonText?: string;
   private lastContextUsage?: { used: number; size: number };
 
   private constructor(readonly adapter: AcpAdapter, private readonly options: Options) {
@@ -223,6 +230,7 @@ export class AcpSession {
     this.framer = new LineFramer(positive(options.maxLineBytes ?? 1024 * 1024, "ACP line limit"));
     this.violationLimit = positive(options.violationLimit ?? 5, "ACP violation limit");
     this.cancelMs = positive(options.cancelMs ?? 1000, "ACP cancellation timeout");
+    this.startupTimeoutMs = positive(options.startupTimeoutMs ?? 20_000, "ACP startup timeout");
     // Construct records BEFORE onBeforeSpawn and spawn so pre-spawn failures never strand the runner lock.
     this.records = new AcpRecords(options.dataRoot, `acp-${randomUUID()}-${this.generation}`, options);
     const env = buildAcpSessionEnv(adapter, options.env);
@@ -276,7 +284,7 @@ export class AcpSession {
     const owner = new AcpSession(adapter, options);
     const onAbort = () => owner.stop("disconnected", "ACP session start cancelled");
     options.signal?.addEventListener("abort", onAbort, { once: true });
-    const startupTimer = setTimeout(() => owner.stop("failed", "ACP session setup timed out"), 5000);
+    const startupTimer = setTimeout(() => owner.stop("failed", "ACP session setup timed out"), owner.startupTimeoutMs);
     try {
       const negotiated = await owner.connection.agent.request(initialize, {
         protocolVersion: PROTOCOL_VERSION, clientCapabilities: {},
@@ -350,6 +358,7 @@ export class AcpSession {
   get resumeRejected(): boolean { return this.resumeRejectedFlag; }
   get negotiated(): boolean { return this.negotiatedFlag; }
   get unsupportedReason(): string | undefined { return this.unsupportedReasonText; }
+  get failureReason(): string | undefined { return this.failureReasonText; }
   get contextUsage(): { used: number; size: number } | undefined {
     return this.lastContextUsage ? { ...this.lastContextUsage } : undefined;
   }
@@ -842,6 +851,7 @@ export class AcpSession {
 
   private stop(state: TerminalState, reason: string): void {
     if (terminal(this.current)) return;
+    this.failureReasonText = reason;
     const wasReady = this.current.kind === "idle" || this.current.kind === "settled" || this.current.kind === "busy" || this.current.kind === "waiting";
     this.current = reduce(this.current, { kind: "stop", state });
     const finish = this.finishPrompt;
