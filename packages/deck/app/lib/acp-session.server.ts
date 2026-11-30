@@ -95,6 +95,7 @@ const MAX_TRACKED_REQUEST_IDS = 256;
 const MAX_UNKNOWN_REQUEST_CARDS = 16;
 // Major 4: Structured-only quota/limit classification (never match free-text error messages).
 const STRUCTURED_LIMIT_CODES = new Set(["rate_limit_exceeded", "quota_exhausted", "usage_exhausted"]);
+const CODEX_LIMIT_ERROR_INFO = new Set(["usagelimitexceeded", "ratelimitexceeded"]);
 const KNOWN_SESSION_UPDATES = new Set([
   "agent_message_chunk",
   "user_message_chunk",
@@ -146,6 +147,9 @@ function isLimitError(error: unknown): boolean {
       return true;
     }
     if (typeof error.data.reason === "string" && STRUCTURED_LIMIT_CODES.has(error.data.reason.toLowerCase())) {
+      return true;
+    }
+    if (typeof error.data.codexErrorInfo === "string" && CODEX_LIMIT_ERROR_INFO.has(error.data.codexErrorInfo.toLowerCase())) {
       return true;
     }
   }

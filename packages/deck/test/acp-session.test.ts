@@ -269,6 +269,30 @@ describe.skipIf(process.platform !== "linux")("ACP v1 scripted agent", () => {
     expect(events[2]?.answers).toBe(events[1]?.id);
   });
 
+  test("classifies codexErrorInfo usageLimitExceeded as usage.exhausted", async () => {
+    const { owner, events } = await start({
+      prompts: [[{
+        kind: "error",
+        code: -32603,
+        message: "Internal error",
+        data: {
+          message: "You’ve hit your usage limit...",
+          codexErrorInfo: "usageLimitExceeded",
+        },
+      }]],
+    });
+    expect(await owner.prompt("hello")).toBe("failed");
+    expect(events).toContainEqual(expect.objectContaining({
+      class: "action",
+      type: "usage.exhausted",
+      title: "Usage limit reached",
+    }));
+    expect(events).toContainEqual(expect.objectContaining({
+      type: "turn.settled",
+      view: { kind: "turn", outcome: "failed", reason: "Usage limit reached" },
+    }));
+  });
+
   test("times out session setup after startupTimeoutMs and records the failure reason", async () => {
     const { owner, events } = await start({ hangOn: "session/new" }, { startupTimeoutMs: 50 });
     expect(owner.state).toEqual({ kind: "failed" });

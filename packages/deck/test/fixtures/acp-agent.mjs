@@ -21,7 +21,14 @@ function steps(actions = []) {
         toolCall: action.toolCall ?? { toolCallId: "fixture-tool", title: "Tool" }, options: action.options,
       } }); break;
       case "result": send({ id: action.id ?? promptId, result: action.result }); break;
-      case "error": send({ id: promptId, error: { code: action.code ?? -32603, message: "Fixture error" } }); break;
+      case "error": send({
+        id: promptId,
+        error: {
+          code: action.code ?? -32603,
+          message: action.message ?? "Fixture error",
+          ...(action.data !== undefined ? { data: action.data } : {}),
+        },
+      }); break;
       case "line": writeSync(1, `${action.line}\n`); break;
       case "exit": process.exit(0);
       case "partial": writeSync(1, '{"jsonrpc":'); closeSync(1); break;
