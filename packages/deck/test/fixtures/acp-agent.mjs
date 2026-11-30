@@ -41,6 +41,7 @@ function handle(line) {
   const message = JSON.parse(line);
   switch (message.method) {
     case "initialize":
+      if (script.hangOn === "initialize") break;
       if (script.initializeErrorCode) {
         send({ id: message.id, error: { code: script.initializeErrorCode, message: "Fixture auth error" } });
         break;
@@ -48,7 +49,10 @@ function handle(line) {
       send({ id: message.id, result: {
       protocolVersion: script.protocolVersion ?? 1, agentCapabilities: script.capabilities ?? {},
     } }); break;
-    case "session/new": send({ id: message.id, result: { sessionId } }); break;
+    case "session/new":
+      if (script.hangOn === "session/new") break;
+      send({ id: message.id, result: { sessionId } });
+      break;
     case "session/load":
       steps(script.onLoad);
       send({ id: message.id, result: {} });

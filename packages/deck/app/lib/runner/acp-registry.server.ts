@@ -864,7 +864,13 @@ export class AcpRunnerRegistry {
         if (terminalKind === "unsupported") {
           throw new LaunchFailure("unavailable", session.unsupportedReason ?? "Agent does not support the required ACP protocol version or capability.");
         }
-        throw new LaunchFailure("start-failed", `ACP session negotiation ended in state '${terminalKind}'.`);
+        const reason = session.failureReason;
+        throw new LaunchFailure(
+          "start-failed",
+          reason
+            ? `ACP session negotiation ended in state '${terminalKind}': ${reason}.`
+            : `ACP session negotiation ended in state '${terminalKind}'.`,
+        );
       }
       if (abortController.signal.aborted || isShuttingDown()) {
         throw new StartRefusal("shutting-down");

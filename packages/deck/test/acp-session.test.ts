@@ -269,6 +269,16 @@ describe.skipIf(process.platform !== "linux")("ACP v1 scripted agent", () => {
     expect(events[2]?.answers).toBe(events[1]?.id);
   });
 
+  test("times out session setup after startupTimeoutMs and records the failure reason", async () => {
+    const { owner, events } = await start({ hangOn: "session/new" }, { startupTimeoutMs: 50 });
+    expect(owner.state).toEqual({ kind: "failed" });
+    expect(owner.failureReason).toBe("ACP session setup timed out");
+    expect(events).toMatchObject([
+      { class: "action", type: "session.failed", title: "ACP session setup timed out" },
+    ]);
+    await expect(start({}, { startupTimeoutMs: 0 })).rejects.toThrow("Invalid ACP startup timeout");
+  });
+
   test("kills the whole process group when cancel is ignored", async () => {
     const { owner, events } = await start({ prompts: [[{ kind: "descendant" }]] }, { cancelMs: 75 });
     const turn = owner.prompt("first");
