@@ -836,7 +836,12 @@ interface TransitionContext {
   historical?: boolean;
   /** Slice 6 G2: live (non-historical) check that a standing approval names a grant covering the pin. */
   verifyLiveGrant?: (scope: string, at: string) => void;
-  /** Slice 6 G4: live, in-transaction dispatch admission for a grant-bound run. */
+  /**
+   * Slice 6 G4: live, in-transaction check that a grant-bound run's grant still covers it. Read
+   * inside the same BEGIN IMMEDIATE transaction as the dispatch admission, result publication
+   * (artefact and agent or check result) and a `done` finish, so a committed revocation or
+   * expiry blocks each of them. A no-op for runs without a binding.
+   */
   admitGrantDispatch?: (at: string) => void;
   /** Slice 6 G8: the capped budget bound at admission for a grant-bound run, if any. */
   boundGrantBudget?: () => { tokens: number; steps: number } | null;
@@ -1035,6 +1040,8 @@ const TRANSITION_TABLE: { [K in FlowEvent["type"]]: TransitionRule<K> } = {
   },
 
   artefact_recorded(ctx, ev) {
+    // Slice 6 G4 (R1-3): a revoked or expired grant publishes no artefact.
+    ctx.admitGrantDispatch?.(ev.at);
     const attKey = `${ev.stepId}:${ev.attemptId}`;
     if (!ctx.startedAttempts.has(attKey) || ctx.settledAttempts.has(attKey)) {
       throw new IllegalFlowTransitionError(ctx.runId, `artefact_recorded requires active started attempt '${attKey}'`);
@@ -1049,6 +1056,8 @@ const TRANSITION_TABLE: { [K in FlowEvent["type"]]: TransitionRule<K> } = {
   },
 
   check_result(ctx, ev) {
+    // Slice 6 G4 (R1-3): a revoked or expired grant retains no check result.
+    ctx.admitGrantDispatch?.(ev.at);
     const attKey = `${ev.stepId}:${ev.attemptId}`;
     if (!ctx.startedAttempts.has(attKey) || ctx.settledAttempts.has(attKey)) {
       throw new IllegalFlowTransitionError(ctx.runId, `check_result requires active started attempt '${attKey}'`);
@@ -1160,6 +1169,10 @@ const TRANSITION_TABLE: { [K in FlowEvent["type"]]: TransitionRule<K> } = {
   },
 
   step_result(ctx, ev) {
+    // Slice 6 G4 (R1-3): a revoked or expired grant retains no agent or check result. A decision
+    // or handoff result records a person's answer and is not a scoped outcome.
+    const resultStepType = ctx.stepById.get(ev.stepId)?.type;
+    if (resultStepType === "agent" || resultStepType === "check") ctx.admitGrantDispatch?.(ev.at);
     const attKey = `${ev.stepId}:${ev.attemptId}`;
     if (!ctx.startedAttempts.has(attKey)) {
       throw new IllegalFlowTransitionError(ctx.runId, `Cannot record 'step_result' for unstarted attempt '${attKey}'`);
@@ -1506,6 +1519,8 @@ const TRANSITION_TABLE: { [K in FlowEvent["type"]]: TransitionRule<K> } = {
       );
     }
     if (ev.data.outcome === "done") {
+      // Slice 6 G4 (R1-3): a revoked or expired grant run never finishes as done.
+      ctx.admitGrantDispatch?.(ev.at);
       if (
         !ctx.hasStarted ||
         ctx.hasStopJudgement ||

@@ -769,29 +769,38 @@ function completeHandoffFollowUp(params: {
     if (step.type === "decision") {
       const opt = step.options.find((o) => o.key === choiceKey);
       if (opt?.end === "done") {
-        store.appendChainedBatch(runId, [
-          (seq, prev) => ({
-            event: {
-              v: 1, runId, seq, eventId: nextEventId("ev_res", seq), prev, at: nowIso,
-              actor: "runner", type: "step_result", stepId, attemptId,
-              data: { outputs: { status: "ok", choice: choiceKey }, tokensUsed: 0, wallTimeMs: 1 },
-            },
-          }),
-          (seq, prev) => ({
-            event: {
-              v: 1, runId, seq, eventId: nextEventId("ev_judge", seq), prev, at: nowIso,
-              actor: "system", type: "judgement", stepId, attemptId,
-              data: { final: "continue", ruleHits: ["step_passed"], reasonCodes: ["ok"], engineTokens: 0 },
-            },
-          }),
-          (seq, prev) => ({
-            event: {
-              v: 1, runId, seq, eventId: nextEventId("ev_fin", seq), prev, at: nowIso,
-              actor: "system", type: "run_finished",
-              data: { outcome: "done", reasonCode: "completed" },
-            },
-          }),
-        ]);
+        const finishWith = (data: { outcome: "done"; reasonCode: "completed" } | { outcome: "stopped"; reasonCode: "grant_revoked" | "grant_expired" }) =>
+          store.appendChainedBatch(runId, [
+            (seq, prev) => ({
+              event: {
+                v: 1, runId, seq, eventId: nextEventId("ev_res", seq), prev, at: nowIso,
+                actor: "runner", type: "step_result", stepId, attemptId,
+                data: { outputs: { status: "ok", choice: choiceKey }, tokensUsed: 0, wallTimeMs: 1 },
+              },
+            }),
+            (seq, prev) => ({
+              event: {
+                v: 1, runId, seq, eventId: nextEventId("ev_judge", seq), prev, at: nowIso,
+                actor: "system", type: "judgement", stepId, attemptId,
+                data: { final: "continue", ruleHits: ["step_passed"], reasonCodes: ["ok"], engineTokens: 0 },
+              },
+            }),
+            (seq, prev) => ({
+              event: {
+                v: 1, runId, seq, eventId: nextEventId("ev_fin", seq), prev, at: nowIso,
+                actor: "system", type: "run_finished",
+                data,
+              },
+            }),
+          ]);
+        try {
+          finishWith({ outcome: "done", reasonCode: "completed" });
+        } catch (err) {
+          // Slice 6 G4 (R1-3): the answer is recorded, but a revoked or expired grant run stops
+          // instead of finishing as done (the store checks the grant inside the transaction).
+          if (!(err instanceof FlowGrantRefusedError)) throw err;
+          finishWith({ outcome: "stopped", reasonCode: grantStopReason(err.reason) });
+        }
         return;
       }
 
@@ -3522,13 +3531,14 @@ export async function runFlow(
               signals,
             });
 
+            // Slice 6 G4 (R1-3): the local branch commit is the grant's scoped outcome. Its retention
+            // follows the durable publication decision: the step_result above committed only
+            // because the store found the grant covering the run inside that transaction, so a
+            // revocation is ordered either before it (no result, no branch) or after it.
             if (
               decision.final !== "stop" &&
               !decision.shouldRewind &&
-              !decision.shouldRerunCheck &&
-              // Slice 6 G4: the local branch commit is the grant's scoped outcome; it is kept only
-              // while the grant still covers the run.
-              (!grantBinding || store.checkGrantForRun(runId, nowIso()) === null)
+              !decision.shouldRerunCheck
             ) {
               keepWorktreeBranch = true;
             }
@@ -4026,7 +4036,11 @@ export async function runFlow(
         }
       } catch (err) {
         const adapterMissing = err instanceof MissingRuntimeAdapterError;
-        const grantRefused = err instanceof GrantRetentionRefusedError ? grantStopReason(err.refusal) : undefined;
+        // Slice 6 G4 (R1-3): a refusal from the pre-retention read, or from the store's in-transaction
+        // grant check on the artefact or result, settles the attempt and stops the run.
+        const grantRefused = err instanceof GrantRetentionRefusedError
+          ? grantStopReason(err.refusal)
+          : grantBinding && err instanceof FlowGrantRefusedError ? grantStopReason(err.reason) : undefined;
         if (adapterMissing || grantRefused || err instanceof WorktreeOutcomeRejectedError || err instanceof GitDiffEvidenceError) {
           keepWorktreeBranch = false;
           const tsIso = nowIso();
@@ -4216,17 +4230,24 @@ export async function runFlow(
 
     // 6. All steps complete -> commit run_finished, checkpoint WAL, and release lock (K10)
     const head = findHead(store, runId);
-    store.appendEvent({
-      v: 1,
-      runId,
-      seq: head.seq + 1,
-      eventId: nextEventId("ev_fin", head.seq + 1),
-      prev: head.hash,
-      at: nowIso(),
-      actor: "system",
-      type: "run_finished",
-      data: { outcome: "done", reasonCode: "completed" },
-    });
+    try {
+      store.appendEvent({
+        v: 1,
+        runId,
+        seq: head.seq + 1,
+        eventId: nextEventId("ev_fin", head.seq + 1),
+        prev: head.hash,
+        at: nowIso(),
+        actor: "system",
+        type: "run_finished",
+        data: { outcome: "done", reasonCode: "completed" },
+      });
+    } catch (err) {
+      // Slice 6 G4 (R1-3): the store checks the grant inside this transaction; a revoked or
+      // expired grant run stops instead of finishing as done.
+      if (grantBinding && err instanceof FlowGrantRefusedError) return stopForGrant(err.reason);
+      throw err;
+    }
     store.checkpointPassive();
 
     const finalLoaded = loadRunState(projectId, runId, { dataRoot: options.dataRoot });

@@ -144,6 +144,15 @@ async function verifiedDecide(
   return decideFlowFromUi({ projectId, runId, handoffId, choiceKey, dataRoot: h.dataRoot, operator, inbox: h.inbox, runOptions });
 }
 
+function revokeGrant(h: GrantHarness, grantId: string): void {
+  const grants = openFlowsGrantStore(projectId, { dataRoot: h.dataRoot });
+  try {
+    grants.revokeGrant(grantId);
+  } finally {
+    grants.close();
+  }
+}
+
 /** An inbox repository whose writes fail while `failing(block)` says so. */
 function flakyInbox(h: GrantHarness, failing: (block: string) => boolean): InboxBridgeTarget {
   const inner = h.repo;
@@ -312,6 +321,67 @@ describe("slice 6 standing approval: scope, gates, notices, resume, refusals", {
       expect(flowBranches()).toBe("");
       expect(events(h, "revoked").some((e) => e.type === "step_started" && e.stepId === "verify")).toBe(false);
     });
+
+    it("R1-3: a revocation racing result retention after the pre-retention read publishes nothing", async () => {
+      const yaml = ticketFlow.replace(/  - id: intake[\s\S]*?end: stopped\n(?=  - id: build)/, "");
+      const hash = writeCatalogueFlow(h, "grant-ticket", yaml);
+      const grant = createGrant(h, { projectId, flowRef: "grant-ticket", flowHash: hash });
+      // evaluateSignals runs after the adapter returned and the pre-retention read passed, before
+      // the artefact and result are committed: the revocation lands in that window.
+      const res = await startUnderGrant(h, { runId: "raced", grantId: grant.grantId, flowRef: "grant-ticket",
+        runOptions: { ...runOptions, evaluateSignals: ({ step }: { step: { id: string } }) => {
+          if (step.id === "build") revokeGrant(h, grant.grantId);
+          return {};
+        } } });
+      expect(res).toMatchObject({ finalStatus: "stopped", terminalReason: "grant_revoked" });
+      expect(calls).toEqual(["build"]);
+      const ledger = events(h, "raced");
+      expect(ledger.filter((e) => e.type === "artefact_recorded" || e.type === "step_result")).toEqual([]);
+      expect(ledger.filter((e) => "stepId" in e && e.stepId === "build").map((e) => e.type))
+        .toEqual(["step_started", "step_failed", "judgement"]);
+      expect(flowBranches()).toBe("");
+    });
+  });
+
+  it("R1-3: a revocation after the last result stops the run instead of finishing done", async () => {
+    const hash = writeCatalogueFlow(h, "grant-simple", simpleGrantFlow());
+    const grant = createGrant(h, { projectId, flowRef: "grant-simple", flowHash: hash });
+    let judged = 0;
+    const res = await startUnderGrant(h, { runId: "late", grantId: grant.grantId, flowRef: "grant-simple",
+      runOptions: { adapter: recordingAdapter(calls), onCrashPoint: (point: CrashPoint) => {
+        if (point === "K9_AFTER_JUDGEMENT" && ++judged === 3) revokeGrant(h, grant.grantId);
+      } } });
+    expect(calls).toEqual(["one", "two", "three"]);
+    expect(res).toMatchObject({ finalStatus: "stopped", terminalReason: "grant_revoked" });
+    const late = events(h, "late");
+    expect(late.at(-1)).toMatchObject({ type: "run_finished", data: { outcome: "stopped", reasonCode: "grant_revoked" } });
+    // Step three's result was committed before the revocation, so it stands; only `done` is refused.
+    expect(late.at(-2)).toMatchObject({ type: "judgement", stepId: "three", data: { final: "continue" } });
+  });
+
+  it("R1-3: a verified done answer after revocation records the answer but stops the run", async () => {
+    const yaml = simpleGrantFlow("grant-gate-done").replace("  - id: two\n    type: agent\n  - id: three\n    type: agent\n", `  - id: ready
+    type: decision
+    always: decide
+    options:
+      - key: open-pr-myself
+        label: Open PR myself
+        end: done
+      - key: stop
+        label: Stop
+        end: stopped
+`);
+    const hash = writeCatalogueFlow(h, "grant-gate-done", yaml);
+    const grant = createGrant(h, { projectId, flowRef: "grant-gate-done", flowHash: hash });
+    const runOptions = { adapter: recordingAdapter(calls) };
+    await expect(startUnderGrant(h, { runId: "gate-done", grantId: grant.grantId, flowRef: "grant-gate-done", runOptions }))
+      .resolves.toMatchObject({ finalStatus: "waiting_decision" });
+    revokeGrant(h, grant.grantId);
+    await expect(verifiedDecide(h, "gate-done", "open-pr-myself", runOptions))
+      .resolves.toMatchObject({ finalStatus: "stopped", terminalReason: "grant_revoked" });
+    const ledger = events(h, "gate-done");
+    expect(ledger.filter((e) => e.type === "handoff_returned")).toHaveLength(1);
+    expect(ledger.some((e) => e.type === "run_finished" && e.data.outcome === "done")).toBe(false);
   });
 
   it("G4: refuses out-of-scope outcomes and outputs, and expiry before the second dispatch stops the run", async () => {
