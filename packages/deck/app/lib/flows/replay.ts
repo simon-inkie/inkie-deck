@@ -12,6 +12,7 @@
 
 import {
   FlowSha256Regex,
+  isStandingApproval,
   type CheckStep,
   type FlowDefinition,
   type FlowEvent,
@@ -31,7 +32,7 @@ export interface ResolvedCheckTarget {
 
 /**
  * Authoritative pinned budget derived solely from the approved flow definition.
- * Neither append nor replay may let run_started.data.budget replace this ceiling.
+ * run_started.data.budget may only lower it (slice 6 G8, standing approval); it never raises it.
  */
 export function resolvePinnedBudget(flow: FlowDefinition): { tokens: number; steps: number } {
   return {
@@ -141,6 +142,8 @@ export function reduceFlowRun(
     stepStates: Object.create(null) as Record<string, StepState>,
     budgetUsed: { tokens: 0, steps: 0 },
     budgetRemaining: { ...initialBudget },
+    budgetCeiling: { ...initialBudget },
+    approval: null,
     recordedArtefacts: Object.create(null) as FlowRunState["recordedArtefacts"],
     runPlanned: null,
     terminalOutcome: null,
@@ -205,6 +208,9 @@ export function reduceFlowRun(
 
       case "flow_approved": {
         state.status = "approved";
+        state.approval = isStandingApproval(event.data)
+          ? { by: "standing_approval", seq: event.seq, scope: event.data.scope }
+          : { by: "human", seq: event.seq };
         break;
       }
 
@@ -215,10 +221,23 @@ export function reduceFlowRun(
       }
 
       case "run_started": {
-        // Major 3: budget comes ONLY from the pinned approved flow definition, never run_started.data.budget
         if (runStartedSeen) break;
         runStartedSeen = true;
         state.status = "running";
+        // Slice 6 G8: the recorded budget is the ceiling. Append and import already refuse a budget
+        // above the pinned flow (or unequal to it without a standing approval); the clamp keeps
+        // replay at or below the pinned ceiling even for a ledger that skipped those checks.
+        {
+          const ceiling = {
+            tokens: Math.min(initialBudget.tokens, event.data.budget.tokens),
+            steps: Math.min(initialBudget.steps, event.data.budget.steps),
+          };
+          state.budgetCeiling = ceiling;
+          state.budgetRemaining = {
+            tokens: Math.max(0, ceiling.tokens - state.budgetUsed.tokens),
+            steps: Math.max(0, ceiling.steps - state.budgetUsed.steps),
+          };
+        }
         break;
       }
 
