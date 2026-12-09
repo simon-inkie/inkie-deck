@@ -29,6 +29,18 @@ export const FlowSafePathSchema = z
   .string()
   .regex(FlowSafePathRegex, "Must be a bounded relative path (max 128 chars)")
   .refine((s) => !s.startsWith("/") && !s.includes(".."), "Path must be relative and cannot contain '..'");
+/**
+ * Repository-relative path cited as judge file evidence. Real repositories hold spaces,
+ * Unicode and `$` in paths, so those are allowed; a leading `/`, any `..` segment and
+ * NUL or other control characters are refused.
+ */
+export const FlowRepoPathSchema = z
+  .string()
+  .min(1)
+  .max(1024)
+  .refine((s) => !s.startsWith("/"), "Path must be relative")
+  .refine((s) => !s.split("/").includes(".."), "Path cannot contain a '..' segment")
+  .refine((s) => !/[\u0000-\u001f\u007f]/.test(s), "Path cannot contain control characters");
 export const FlowPrivateRefSchema = z.string().regex(FlowPrivateRefRegex, "Must be an opaque CSPRNG private ref (priv_<32 hex>)");
 export const FlowEffectKeySchema = z.string().regex(FlowEffectKeyRegex, "Must be a deterministic effect key (eff_<24 hex>)");
 export const FlowIsoTimestampSchema = z.string().regex(FlowIsoTimestampRegex, "Must be a strict ISO-8601 UTC timestamp");
@@ -275,7 +287,7 @@ export const FlowJudgeEvidenceSchema = z.discriminatedUnion("kind", [
     .object({
       kind: z.literal("file"),
       commit: FlowGitShaSchema,
-      path: FlowSafePathSchema,
+      path: FlowRepoPathSchema,
       line: z.number().int().positive(),
     })
     .strict(),

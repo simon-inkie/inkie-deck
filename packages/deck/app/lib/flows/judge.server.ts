@@ -191,8 +191,9 @@ export function createGitFileLineResolver(repoRoot: string): FileLineResolver {
         { timeout: FILE_EVIDENCE_TIMEOUT_MS, maxBuffer: 8 * 1024 * 1024, encoding: "utf8" },
         (error, stdout) => {
           if (error) return resolve(false);
-          const lines = stdout.endsWith("\n") ? stdout.slice(0, -1).split("\n") : stdout.split("\n");
-          resolve(line <= lines.length);
+          // An empty blob has no lines, so even line 1 does not resolve.
+          const lineCount = stdout === "" ? 0 : (stdout.endsWith("\n") ? stdout.slice(0, -1) : stdout).split("\n").length;
+          resolve(line <= lineCount);
         },
       );
     });

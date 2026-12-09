@@ -18,13 +18,14 @@ import {
   type CrashPoint,
 } from "../../app/lib/flows/runner.server.js";
 import { canonicalJsonStringify, openFlowsStore, type FlowJudgeSettings } from "../../app/lib/flows/store.server.js";
-import type { FlowEvent, FlowJudgementEvent } from "../../app/lib/flows/types.js";
+import { FlowRepoPathSchema, type FlowEvent, type FlowJudgementEvent } from "../../app/lib/flows/types.js";
 import { validateFlowYaml } from "../../app/lib/flows/validator.js";
 
 const actorId = "operator-1";
 const CANARY = "canary_undeclared_output";
 const PLANTED = "PLANTED private reason text";
 const OUTCOMES = ["continue", "notify", "decide", "stop"] as const;
+const ODD_PATH = "src/my file $x \u00e9.mjs";
 
 const judgeFlowYaml = `flow: judge-fixture
 version: 1
@@ -126,6 +127,8 @@ describe("slice 6 judge node", { timeout: 30_000 }, () => {
     git(repoRoot, ["config", "user.name", "operator-1"]);
     git(repoRoot, ["config", "user.email", "operator-1@example.invalid"]);
     fs.writeFileSync(path.join(repoRoot, "src", "math.mjs"), "export function add(a, b) {\n  return a + b;\n}\n");
+    fs.writeFileSync(path.join(repoRoot, "src", "empty.txt"), "");
+    fs.writeFileSync(path.join(repoRoot, ODD_PATH), "export const odd = 1;\n");
     git(repoRoot, ["add", "."]);
     git(repoRoot, ["commit", "-m", "initial commit"]);
     headSha = git(repoRoot, ["rev-parse", "HEAD"]);
@@ -419,6 +422,35 @@ describe("slice 6 judge node", { timeout: 30_000 }, () => {
       expect(() => importFlowProgress({ projectRoot, projectId, runId, dataRoot: rejectedRoot }))
         .toThrow("Invalid flow transition at ledger line");
       expect(fs.existsSync(rejectedRoot)).toBe(false);
+    });
+
+    it("resolves a repository path with spaces, Unicode and $", async () => {
+      prepare();
+      verdictFor = () => ({
+        outcome: "continue", reason: { code: "ok" }, confidence: 0.9,
+        evidence: [{ kind: "file", commit: headSha, path: ODD_PATH, line: 1 }],
+      });
+      await expect(run()).resolves.toMatchObject({ finalStatus: "finished" });
+      expect(judgementsFor(read().events, "judge")[0]!.data).toMatchObject({ final: "continue" });
+    });
+
+    it("treats an empty blob as having no lines", async () => {
+      prepare();
+      verdictFor = () => ({
+        outcome: "continue", reason: { code: "ok" }, confidence: 0.9,
+        evidence: [{ kind: "file", commit: headSha, path: "src/empty.txt", line: 1 }],
+      });
+      await expect(run()).resolves.toMatchObject({ finalStatus: "waiting_decision" });
+      expect(judgementsFor(read().events, "judge")[0]!.data).toMatchObject({
+        final: "decide", reasonCodes: ["unsupported_judgement"],
+      });
+    });
+
+    it("still refuses traversal, absolute and control-character evidence paths", () => {
+      for (const ok of [ODD_PATH, "docs/read me.md", "a/$HOME/b"]) expect(FlowRepoPathSchema.safeParse(ok).success).toBe(true);
+      for (const bad of ["/etc/passwd", "../x", "src/../../x", "a\u0000b", "a\nb", "a\u007fb", ""]) {
+        expect(FlowRepoPathSchema.safeParse(bad).success, JSON.stringify(bad)).toBe(false);
+      }
     });
 
     it("retains the existing successful continue envelope", async () => {
