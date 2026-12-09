@@ -43,15 +43,16 @@ record each start, and route human decisions through the inbox.
 
 ## Test plan
 
-Run the named cases above in `test/flows/slice-6-judge.test.ts` and
-`test/flows/slice-6-grants.test.ts` against synthetic flow definitions,
+Run the named cases above in `test/flows/slice-6-judge.test.ts`,
+`test/flows/slice-6-approval.test.ts` (G1 to G3, G6 to G8) and
+`test/flows/slice-6-approval-gates.test.ts` (G4, G5, G9 to G11) against synthetic flow definitions,
 recorded evidence, temporary stores and worktrees, fake adapters and a fixture
 inbox. Exercise the real flow action, runner, replay and projection boundaries.
 Apply and reverse each deliberate failure in isolation. Use no live agents,
 provider calls or external writes.
 
 ```sh
-pnpm -C packages/deck exec vitest run test/flows/slice-6-judge.test.ts test/flows/slice-6-grants.test.ts
+pnpm -C packages/deck exec vitest run test/flows/slice-6-judge.test.ts test/flows/slice-6-approval.test.ts test/flows/slice-6-approval-gates.test.ts
 ```
 
 ## Follow-ups
@@ -109,3 +110,69 @@ pnpm -C packages/deck exec vitest run test/flows/slice-6-judge.test.ts test/flow
   stop, since nothing was dispatched.
 - G8 dependency: reservations are checked against the pinned flow budget;
   grant ceilings follow in Part 2.
+
+### 2026-12-09: Standing approval implementation (G1 to G11)
+
+- G1: grants live in `flow_grants`, bindings in `grant_runs`, both in the
+  project `flows.db`. IDs are `grant_` plus 32 hex, minted by the store.
+  Grant writes use a grant-only connection (`openFlowsGrantStore`) with its
+  own `BEGIN IMMEDIATE`, so revocation commits while a runner holds the owner
+  lock. The export carries only the run's `flow_approved` envelope.
+- G2: `flow_approved` is a strict union of the legacy human payload and
+  `{ flowHash, by: standing_approval, scope }`. The standing variant is
+  runner-only and, live, must name a local grant covering the pin; historical
+  import validates the shape without a grant. The stream shows the recorded
+  approval. Plain Start refuses a grant-backed run.
+- G3: `operator-identity.server.ts` mints a single-use `VerifiedOperator`
+  bound to the digest of one operation (60 s). Remote, cross-origin (no
+  Origin, or `Sec-Fetch-Site` other than `same-origin`) and Deck-launched
+  runtime callers are refused in both modes. Grant creation adds an
+  out-of-band code from a pluggable verifier (local console implementation,
+  code on stderr); on by default, off with `DECK_FLOWS_GRANT_CONFIRMATION=0`,
+  which accepts the documented same-user OS shell limit. The runtime probe
+  maps the loopback peer port through `/proc` to a process and refuses when
+  it or an ancestor carries `DECK_PTY_SESSION_ID`; it fails closed when it
+  cannot map the peer.
+- G4: dispatch admission re-reads the grant inside the `step_started`
+  transaction; resume and pre-retention (agent result and local branch)
+  recheck it. A refused attempt is settled with `step_failed`, a `stop`
+  judgement (`ruleHits: [grant_invalid]`) and `run_finished` with
+  `grant_revoked` or `grant_expired`. Grant-eligible definitions must have
+  `output.kind` absent or `branch_ready`.
+- G5: the store refuses `preanswer_given` on a standing-approval run. Gate
+  answers on grant runs go through `submitHandoffReturn` with a verified
+  operator, whose server-owned ID is stamped.
+- G6/G7: `start-under-grant` resolves the exact catalogue definition, then
+  `admitGrantRun` pins, plans, records the standing approval and binds the
+  run in one transaction. An identical retry returns the same run (or
+  `inProgress` while it runs); a different grant or pin, or a run without a
+  binding, is a conflict.
+- G8: the bound budget is min(pinned, grant) per dimension, recorded on
+  `run_started`; replay and the stream read it, and J6 reservations are
+  checked against it.
+- G9: the approval notice ID is `act_` plus 20 hex of sha256 over the run
+  ID, approval sequence and hash; it uses step `flow` and reason
+  `standing_approval`. Committed notices are delivered before each dispatch
+  on a grant run, and a failure stops the start until a retry delivers it.
+- G10: `check_result` carries an optional bounded `errorClass`
+  (`unclassified` when out of shape); same-check counts are rebuilt from the
+  ledger, counting all prior failures when any lacks a class. Resume is an
+  identical start-under-grant retry; the stream offers it for an admitted or
+  running grant run, including one with a durable answer.
+- G11: eligibility is re-resolved from the catalogue on every start and
+  retry, never from the ledger `source`. Drafts, inline YAML and unknown
+  references are `not_in_catalogue`. Inbox-file answers on grant runs count
+  as unanswered; the card is posted for routing only.
+- Deliberate failures: each applied alone, red, restored, green. G6 has no
+  named failure; dropping the loopback refusal was used. G2 and G8 have a
+  second barrier (missing binding conflict; the store's ceiling rule), so
+  their red shows the first barrier gone, not an unguarded dispatch.
+- Gaps: the dev server load context carries no peer port, so the runtime
+  probe refuses all grant operations there; only `DECK_PTY_SESSION_ID`
+  marks a Deck runtime (ACP-launched runtimes are not yet marked); runtime
+  permission requests are unchanged; a revocation that commits between the
+  pre-retention check and the retaining commit is caught at the next
+  dispatch, not before retention. `type: flow` steps do not validate today,
+  so the dynamic-children refusal is defence in depth.
+- Depends on Part 1 (J6 reservations, judge settlement). Trigger sources
+  stay in slice 7.
