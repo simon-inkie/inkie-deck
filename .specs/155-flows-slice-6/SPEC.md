@@ -183,3 +183,27 @@ pnpm -C packages/deck exec vitest run test/flows/slice-6-judge.test.ts test/flow
   so the dynamic-children refusal is defence in depth.
 - Depends on Part 1 (J6 reservations, judge settlement). Trigger sources
   stay in slice 7.
+
+### 2026-12-09: Part 2 review pass 1 fixes (R1-1 to R1-3)
+
+- R1-1: the runtime probe matches the complete accepted socket tuple (the
+  caller's address and port as the row's local endpoint, the server's as its
+  remote endpoint; the production load context now carries the server's
+  local address and port). More than one matching socket, no owner, an
+  unreadable or unparseable ancestor stat, or an ancestry walk that does not
+  reach init is `unknown`. A socket held by several processes is classified
+  by every holder.
+- R1-2: decision cards for grant runs carry `flow-project-id` and
+  `flow-grant`. A thread Answer on such a card is checked against the ledger
+  (head sequence and hash, open handoff, offered choice), needs a verified
+  operator and settles through the verified decide path; the card is marked
+  answered only after settlement. Refusals leave it open; free-text and
+  pushback replies are refused on grant gates. Dismiss is unchanged (the run
+  still treats it as unanswered).
+- R1-3: the store checks the grant inside the transaction that commits
+  `artefact_recorded`, `check_result`, an agent or check `step_result`, and
+  `run_finished(done)`. A refused result settles the attempt and stops the
+  run with the grant reason; a refused `done` (last step or a verified
+  `end: done` answer) stops it instead. Branch retention follows the
+  committed result rather than a separate read. Decision and handoff results
+  record a person's answer and are not checked.
