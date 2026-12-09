@@ -135,6 +135,23 @@ export function buildDeterministicNotifyCardId(
   return `act_${digest}`;
 }
 
+/**
+ * Slice 6 G9: deterministic notice ID for a committed standing approval, derived from the
+ * approval's run ID, sequence and hash (no step judgement is invented for it).
+ */
+export function buildDeterministicApprovalNoticeId(
+  runId: string,
+  approvalSeq: number,
+  approvalHash: string,
+): string {
+  const digest = crypto
+    .createHash("sha256")
+    .update(JSON.stringify(["deck-flow-approval-v1", runId, approvalSeq, approvalHash]))
+    .digest("hex")
+    .slice(0, 20);
+  return `act_${digest}`;
+}
+
 function parseFlowHandoffId(rawMeta: string): string | undefined {
   if (!rawMeta.trim()) return undefined;
   try {

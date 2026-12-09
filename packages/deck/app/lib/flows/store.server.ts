@@ -909,6 +909,10 @@ const TRANSITION_TABLE: { [K in FlowEvent["type"]]: TransitionRule<K> } = {
     if (ev.actor !== "human") {
       throw new IllegalFlowTransitionError(ctx.runId, "Only a human can save a pre-answer");
     }
+    // Slice 6 G5: a standing approval confers no pre-answer authority; its gates wait for a person.
+    if (ctx.approvalBy !== "human") {
+      throw new IllegalFlowTransitionError(ctx.runId, "A run under standing approval takes no pre-answers");
+    }
     const step = ctx.stepById.get(ev.data.stepId);
     const question = step && getPlanningDecision(step);
     if (!question || question.liveOnly || !question.options.some((option) => option.key === ev.data.choiceKey)) {
