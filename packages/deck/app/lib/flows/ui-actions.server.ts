@@ -27,8 +27,12 @@ import {
 import { collectPlanningDecisions } from "./decisions.js";
 import type { InboxBridgeTarget } from "./inbox-bridge.server.js";
 import { loadRunState } from "./load-run.server.js";
+import YAML from "yaml";
+import type { AppLoadContext } from "react-router";
+import type { InboxRepository } from "../inbox.server.js";
 import {
   consumeVerifiedOperator,
+  verifyOperatorRequest,
   type VerifiedOperator,
 } from "./operator-identity.server.js";
 import { acquireOwnerLock, RunnerLockBusyError } from "./owner.server.js";
@@ -766,4 +770,83 @@ export async function decideFlowFromUi(
     });
   }
   return startFlowFromUi(params);
+}
+
+/** The metadata of a grant-run gate card, or null when the card is not one. */
+export async function readGrantGateCardMeta(
+  repo: InboxRepository,
+  agentName: string,
+  participantName: string,
+  decisionId: string,
+): Promise<Record<string, unknown> | null> {
+  const blocks = await repo.readBlocks(agentName, participantName);
+  const block = [...blocks].reverse().find((b) => b.card?.decisionId === decisionId);
+  if (!block) return null;
+  try {
+    const parsed: unknown = YAML.parse(block.rawMeta ?? "");
+    const meta = parsed !== null && typeof parsed === "object" ? (parsed as Record<string, unknown>) : {};
+    return meta["flow-grant"] === true ? meta : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Slice 6 G11 (R1-2): an inbox Answer on a grant-run gate card. The card is only a route: its
+ * project, run, handoff and head are checked against the ledger, the caller must be a verified
+ * operator (G3), and the answer is settled through the verified decide path. The card is marked
+ * answered only after that settlement is durable, so a refused or failed answer leaves it open.
+ * Returns null when the card is not a grant gate card (the ordinary file answer applies).
+ */
+export async function answerGrantGateCardFromInbox(params: {
+  request: Request;
+  context: AppLoadContext | undefined;
+  repo: InboxRepository;
+  agentName: string;
+  participantName: string;
+  decisionId: string;
+  choiceKey: string;
+  dataRoot?: string;
+  inbox?: InboxBridgeTarget;
+  runOptions?: Omit<RunFlowOptions, "dataRoot" | "inbox">;
+}): Promise<null | { settled: true; projectId: string; runId: string }> {
+  const meta = await readGrantGateCardMeta(params.repo, params.agentName, params.participantName, params.decisionId);
+  if (!meta) return null;
+
+  const projectId = assertValidId(String(meta["flow-project-id"] ?? ""), "flow project id");
+  const runId = assertValidId(String(meta["flow-run-id"] ?? ""), "flow run id");
+  const handoffId = assertValidId(String(meta["flow-handoff-id"] ?? params.decisionId), "handoffId");
+  const choiceKey = assertValidId(params.choiceKey, "choiceKey");
+  const headSeq = Number(meta["flow-head-seq"]);
+  const headHash = String(meta["flow-head-hash"] ?? "");
+  if (!isGrantBackedRun(projectId, runId, params.dataRoot)) throw new FlowDecisionConflictError();
+
+  // Head binding: the card must name the live ledger position it was emitted at, and the gate
+  // it names must still be the open one offering this choice.
+  const store = openFlowsStore(projectId, { dataRoot: params.dataRoot, readonly: true });
+  let headMatches = false;
+  try {
+    headMatches = Number.isInteger(headSeq) && store.getEvents(runId).some((row) => row.seq === headSeq && row.hash === headHash);
+  } finally {
+    store.close();
+  }
+  const active = loadRunState(projectId, runId, { dataRoot: params.dataRoot }).state.activeHandoff;
+  if (!headMatches || active?.handoffId !== handoffId || !active.optionKeys.includes(choiceKey)) {
+    throw new FlowDecisionConflictError();
+  }
+
+  const operator = verifyOperatorRequest({
+    request: params.request,
+    context: params.context,
+    operation: "grant_gate_answer",
+    fields: { projectId, runId, handoffId, choiceKey },
+  });
+  await decideFlowFromUi({
+    projectId, runId, handoffId, choiceKey, operator,
+    ...(params.dataRoot !== undefined ? { dataRoot: params.dataRoot } : {}),
+    ...(params.inbox ? { inbox: params.inbox } : {}),
+    ...(params.runOptions ? { runOptions: params.runOptions } : {}),
+  });
+  await params.repo.answerCard(params.agentName, params.participantName, params.decisionId, choiceKey);
+  return { settled: true, projectId, runId };
 }

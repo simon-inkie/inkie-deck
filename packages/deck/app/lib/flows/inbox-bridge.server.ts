@@ -27,6 +27,12 @@ export interface InboxBridgeTarget {
   agentName: string;
   participantName: string;
   repo?: InboxRepository;
+  /**
+   * Slice 6 G11: set by the runner for a grant-backed run. Its decision cards then name the
+   * project and are marked as grant gates, so an inbox Answer is routed through the verified
+   * decide path instead of being written as a file answer the runner ignores.
+   */
+  grantProjectId?: string;
 }
 
 export interface EmitDecisionCardParams {
@@ -262,6 +268,7 @@ export async function emitDecisionCardToInbox(
     "flow-step-id": params.stepId,
     "flow-reason-code": params.reasonCode,
     ...(params.alwaysDecide ? { "flow-always-decide": true } : {}),
+    ...(params.target.grantProjectId ? { "flow-project-id": params.target.grantProjectId, "flow-grant": true } : {}),
     options: normalizedOptions,
   };
 

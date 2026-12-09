@@ -1302,6 +1302,9 @@ export async function runFlow(
     if (grantBinding && !options.inbox) {
       throw new Error(`Flow run '${runId}' runs under a standing approval and needs an inbox target`);
     }
+    if (grantBinding && options.inbox) {
+      options = { ...options, inbox: { ...options.inbox, grantProjectId: projectId } };
+    }
 
     const runStore = store;
     const reloadRun = () => {

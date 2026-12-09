@@ -33,6 +33,8 @@ import { useFetcher, useFetchers, useLocation, useNavigate, useSearchParams } fr
 import type { Route } from "./+types/threads.$agent";
 import { RouteErrorPanel } from "~/components/RouteErrorPanel";
 import { makeStores } from "~/lib/stores.server";
+import { answerGrantGateCardFromInbox, FlowDecisionConflictError, readGrantGateCardMeta } from "~/lib/flows/ui-actions.server";
+import { OperatorVerificationError } from "~/lib/flows/operator-identity.server";
 import { canWriteFromRequest, requireSameOriginWrite } from "~/lib/request-origin.server";
 import { resolveNow } from "~/lib/time";
 import { mcUser, tmuxEnabled } from "~/lib/instance.server";
@@ -544,7 +546,30 @@ export async function action({ request, params, context }: Route.ActionArgs) {
     return { ok: true };
   }
 
+  // Slice 6 G11 (R1-2): a gate card for a grant-backed run is answered only through the verified
+  // decide path; a free-text or pushback reply can never settle it, and a refused answer leaves
+  // the card open.
+  if ((payload.intent === "custom" || payload.intent === "pushback")
+    && await readGrantGateCardMeta(inbox, agent, user, payload.decisionId)) {
+    return Response.json({ ok: false, error: "Answer this flow gate with one of its offered choices." }, { status: 409 });
+  }
+
   if (payload.intent === "answer") {
+    try {
+      const settled = await answerGrantGateCardFromInbox({
+        request, context, repo: inbox, agentName: agent, participantName: user,
+        decisionId: payload.decisionId, choiceKey: payload.answerKey,
+      });
+      if (settled) return { ok: true, alreadyAnswered: false };
+    } catch (err) {
+      if (err instanceof OperatorVerificationError) {
+        return Response.json({ ok: false, error: "Answering this flow gate needs a verified operator.", operatorRefusal: err.reason }, { status: 403 });
+      }
+      if (err instanceof FlowDecisionConflictError) {
+        return Response.json({ ok: false, error: "This flow gate is no longer open for that answer." }, { status: 409 });
+      }
+      throw err;
+    }
     // Answer the card by stable decision-id
     const result = await inbox.answerCard(
       agent,

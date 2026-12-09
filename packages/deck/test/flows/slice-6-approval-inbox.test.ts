@@ -1,0 +1,115 @@
+/**
+ * Slice 6 G11 (review R1-2): an inbox Answer on a grant-run gate card reaches the run through the
+ * verified decide path, and a refused answer leaves the card open. Drives the real thread action
+ * with a temporary inbox and store; fake verifier and probe only.
+ */
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import YAML from "yaml";
+import { loadRunState } from "../../app/lib/flows/load-run.server.js";
+import { action as threadAction } from "~/routes/threads.$agent";
+import {
+  createGrant,
+  DEFAULT_PROJECT as projectId,
+  HOST,
+  setupGrantHarness,
+  simpleGrantFlow,
+  startUnderGrant,
+  writeCatalogueFlow,
+  type GrantHarness,
+} from "./slice-6-approval-fixture.js";
+
+vi.mock("~/lib/tmux.server", async (importOriginal) => ({
+  ...await importOriginal<typeof import("~/lib/tmux.server")>(),
+  captureTmuxPane: vi.fn(),
+  pushMessageToIdleAgent: vi.fn(async () => {}),
+  sendKeysToWindow: vi.fn(async () => ({ status: "submitted" })),
+  sendNamedKeyToWindow: vi.fn(),
+  wakeIdleAgent: vi.fn(async () => {}),
+}));
+
+const gatedFlow = simpleGrantFlow("grant-gated").replace("steps:\n", `steps:
+  - id: confirm
+    type: decision
+    title: Confirm the change
+    options:
+      - key: go
+        label: Go
+      - key: stop
+        label: Stop
+        end: stopped
+`);
+
+describe("slice 6 grant gate cards answered from the inbox", { timeout: 60_000 }, () => {
+  let h: GrantHarness;
+
+  beforeEach(() => {
+    h = setupGrantHarness();
+    vi.stubEnv("FLOWS_DATA_ROOT", h.dataRoot);
+    vi.stubEnv("FLOWS_PROJECT_ROOT", h.projectRoot);
+    vi.stubEnv("INBOX_ROOT", h.inboxRoot);
+    vi.stubEnv("MC_USER", h.inbox.participantName);
+    vi.stubEnv("FLOWS_INBOX_AGENT", h.inbox.agentName);
+    vi.stubEnv("HOST", undefined);
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    h.cleanup();
+  });
+
+  async function post(fields: Record<string, string>): Promise<{ status: number; body: Record<string, unknown> }> {
+    const request = new Request(`http://${HOST}/threads/${h.inbox.agentName}`, {
+      method: "POST",
+      headers: { host: HOST, origin: `http://${HOST}`, "sec-fetch-site": "same-origin" },
+      body: new URLSearchParams(fields),
+    });
+    const result: unknown = await threadAction({
+      request, params: { agent: h.inbox.agentName }, context: { socketAddress: "127.0.0.1" },
+      url: new URL(request.url), pattern: "/threads/:agent",
+    } as never).catch((thrown: unknown) => thrown);
+    if (result instanceof Response) return { status: result.status, body: (await result.json()) as Record<string, unknown> };
+    return { status: 200, body: result as Record<string, unknown> };
+  }
+
+  async function gateCard(handoffId: string) {
+    const blocks = await h.repo.readBlocks(h.inbox.agentName, h.inbox.participantName);
+    return blocks.find((b) => b.card?.decisionId === handoffId)!;
+  }
+
+  it("routes an offered-choice Answer through verified decide and clears the card only after settlement", async () => {
+    const hash = writeCatalogueFlow(h, "grant-gated", gatedFlow);
+    const grant = createGrant(h, { projectId, flowRef: "grant-gated", flowHash: hash });
+    await expect(startUnderGrant(h, { runId: "gated", grantId: grant.grantId, flowRef: "grant-gated" }))
+      .resolves.toMatchObject({ finalStatus: "waiting_decision" });
+    const handoffId = loadRunState(projectId, "gated", { dataRoot: h.dataRoot }).state.activeHandoff!.handoffId;
+    const meta = YAML.parse((await gateCard(handoffId)).rawMeta ?? "") as Record<string, unknown>;
+    expect(meta).toMatchObject({ "flow-grant": true, "flow-project-id": projectId, "flow-run-id": "gated" });
+
+    // Free text and pushback can never settle a grant gate, and leave the card open.
+    expect((await post({ intent: "custom", decisionId: handoffId, text: "sure" })).status).toBe(409);
+    expect((await post({ intent: "pushback", decisionId: handoffId, note: "hmm" })).status).toBe(409);
+    // A Deck-launched runtime is refused: the card stays open and the run keeps waiting.
+    h.probe.verdict = "deck_runtime";
+    const refused = await post({ intent: "answer", decisionId: handoffId, answerKey: "go" });
+    expect(refused).toMatchObject({ status: 403, body: { operatorRefusal: "deck_runtime" } });
+    expect((await gateCard(handoffId)).card?.answered).toBeFalsy();
+    expect(loadRunState(projectId, "gated", { dataRoot: h.dataRoot }).state.activeHandoff?.handoffId).toBe(handoffId);
+    // A choice the gate does not offer is refused before any write.
+    h.probe.verdict = "not_runtime";
+    expect((await post({ intent: "answer", decisionId: handoffId, answerKey: "ship-it" })).status).toBe(409);
+    expect((await gateCard(handoffId)).card?.answered).toBeFalsy();
+
+    // The verified operator's Answer settles the gate and the run goes on.
+    const answered = await post({ intent: "answer", decisionId: handoffId, answerKey: "go" });
+    expect(answered).toMatchObject({ status: 200, body: { ok: true } });
+    const after = loadRunState(projectId, "gated", { dataRoot: h.dataRoot });
+    expect(after.events.filter((e) => e.type === "handoff_returned")).toMatchObject([
+      { data: { handoffId, choiceKey: "go", actorId: "verified-op" } },
+    ]);
+    expect(after.state.status).toBe("finished");
+    expect((await gateCard(handoffId)).card?.answered).toBe("go");
+
+    // A replayed Answer for the settled gate is refused, not re-applied.
+    expect((await post({ intent: "answer", decisionId: handoffId, answerKey: "go" })).status).toBe(409);
+  });
+});
