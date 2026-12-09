@@ -240,6 +240,8 @@ export async function startUnderGrant(
     flowRef: params.flowRef,
     operator,
     inbox: params.inbox ?? h.inbox,
+    // Generous per-step deadline so a loaded machine does not turn a slow stub step into a stop.
+    stepTimeoutMs: 30_000,
     ...h.catalogue,
     ...(params.dataRoot ? { dataRoot: params.dataRoot } : {}),
     ...(params.runOptions ? { runOptions: params.runOptions } : {}),
