@@ -522,3 +522,55 @@ export function evaluateStepJudgement(
     ...(rewindTargetStepId !== undefined ? { rewindTargetStepId } : {}),
   };
 }
+
+/** What a judge node's model contributed to the attempt (slice 6 J5). */
+export type JudgeContribution =
+  | { kind: "verdict"; outcome: FlowJudgementOutcome; reasonCode: FlowReasonCode; stopItem?: number }
+  | { kind: "unsupported" }
+  | { kind: "skipped" };
+
+/**
+ * Combine a judge node's rule floor with its model contribution at the monotonic floor
+ * continue < notify < decide < stop. The model can only raise: a verdict below the rule
+ * floor is ignored, and an untrusted or missing verdict contributes at least `decide`
+ * with `unsupported_judgement`. A cited stop-list item escalates to at least `decide`.
+ * Rewinds and reruns are cleared at `decide` or `stop`, before any transition is chosen.
+ */
+export function combineJudgeOutcome(
+  ruleDecision: StepJudgementDecision,
+  contribution: JudgeContribution,
+): StepJudgementDecision {
+  const modelOutcome: FlowJudgementOutcome | undefined =
+    contribution.kind === "verdict"
+      ? maxOutcome(contribution.outcome, contribution.stopItem !== undefined ? "decide" : undefined)
+      : contribution.kind === "unsupported"
+        ? "decide"
+        : undefined;
+  const final = maxOutcome(ruleDecision.final, modelOutcome);
+
+  const ruleRaised = ruleDecision.final !== "continue";
+  const ruleHits: FlowRuleHit[] = ruleRaised ? [...ruleDecision.ruleHits] : [];
+  const reasonCodes: FlowReasonCode[] = ruleRaised ? [...ruleDecision.reasonCodes] : [];
+  if (contribution.kind === "unsupported") {
+    addUnique(ruleHits, "unsupported_judgement");
+    addUnique(reasonCodes, "unsupported_judgement");
+  } else if (contribution.kind === "verdict" && modelOutcome && OUTCOME_RANK[modelOutcome] > OUTCOME_RANK.continue) {
+    addUnique(ruleHits, "judge_verdict");
+    addUnique(reasonCodes, contribution.reasonCode === "ok" ? "decision_required" : contribution.reasonCode);
+  }
+
+  const clearsMovement = OUTCOME_RANK[final] >= OUTCOME_RANK.decide;
+  // At continue, retain the existing successful envelope; the model's own code stays private.
+  const passed = final === "continue";
+  return {
+    final,
+    ruleHits: passed ? ["step_passed"] : ruleHits,
+    reasonCodes: passed ? ["ok"] : reasonCodes,
+    engineTokens: 0,
+    shouldRewind: clearsMovement ? false : ruleDecision.shouldRewind,
+    shouldRerunCheck: clearsMovement ? false : ruleDecision.shouldRerunCheck,
+    ...(!clearsMovement && ruleDecision.rewindTargetStepId !== undefined
+      ? { rewindTargetStepId: ruleDecision.rewindTargetStepId }
+      : {}),
+  };
+}

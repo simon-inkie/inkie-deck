@@ -393,6 +393,15 @@ export function reduceFlowRun(
         const stepId = event.stepId ?? "unknown";
         const attemptId = event.attemptId;
         const step = state.stepStates[stepId];
+        // Slice 6 J6: a judge node's model usage is charged once, from its recorded judgement.
+        if (event.data.engineTokens > 0) {
+          state.budgetUsed.tokens += event.data.engineTokens;
+          state.budgetRemaining.tokens = Math.max(0, state.budgetRemaining.tokens - event.data.engineTokens);
+          // Attribute the same charge to the attempt for display; the budget above counts it once.
+          if (step && attemptId && step.attempts[attemptId]) {
+            step.attempts[attemptId]!.tokensUsed += event.data.engineTokens;
+          }
+        }
         if (step) {
           step.lastJudgement = {
             final: event.data.final,

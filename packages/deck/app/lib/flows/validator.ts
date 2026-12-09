@@ -11,13 +11,24 @@
  * - Options cannot specify both goto and end.
  * - Option with key 'stop' must specify end.
  * - Rule names must belong to the fixed rule library.
+ * - Judge nodes (`role: judge`, slice 6 J7) must name the roles they are independent of,
+ *   read only strictly earlier steps through bounded typed references, and use a closed
+ *   reason-code subset. Judge keys are refused on every other agent step.
  */
 
 import { createHash } from "node:crypto";
 import { parse as parseYaml } from "yaml";
 import { z } from "zod";
 import type { FlowDefinition } from "./types.js";
-import { FlowIdRegex } from "./types.js";
+import {
+  FLOW_JUDGE_MAX_READS,
+  FlowIdRegex,
+  FlowJudgeReadKindSchema,
+  FlowJudgeReasonCodeSchema,
+} from "./types.js";
+
+export const JUDGE_ROLE = "judge";
+const JUDGE_ONLY_KEYS = ["differs_from", "reads", "reason_codes", "model"] as const;
 
 export const ALLOWED_RULE_NAMES = [
   "loop_count",
@@ -64,6 +75,14 @@ const AgentStepSchema = BaseStepSchema.extend({
   role: z.string().optional(),
   prompt: z.string().optional(),
   outputs: z.array(z.string().regex(FlowIdRegex)).optional(),
+  differs_from: z.array(z.string().regex(FlowIdRegex)).min(1).max(8).optional(),
+  reads: z
+    .array(z.object({ step: z.string().regex(FlowIdRegex), kind: FlowJudgeReadKindSchema }).strict())
+    .min(1)
+    .max(FLOW_JUDGE_MAX_READS)
+    .optional(),
+  reason_codes: z.array(FlowJudgeReasonCodeSchema).min(1).max(16).optional(),
+  model: z.string().regex(FlowIdRegex, "Model profile must be a bounded identifier").optional(),
 }).strict();
 
 const CheckStepSchema = BaseStepSchema.extend({
@@ -154,6 +173,91 @@ const FlowSchema = z
     steps: z.array(StepSchema).min(1),
   })
   .strict();
+
+const READ_KIND_TARGETS: Record<string, ReadonlyArray<FlowDefinition["steps"][number]["type"]>> = {
+  artefact: ["agent"],
+  check: ["check"],
+  commit: ["agent"],
+  verdict: ["handoff", "decision"],
+};
+
+function validateJudgeNode(
+  flow: FlowDefinition,
+  step: Extract<FlowDefinition["steps"][number], { type: "agent" }>,
+  i: number,
+  seenStepIds: readonly string[],
+  errors: ValidationError[],
+): void {
+  if (step.role !== JUDGE_ROLE) {
+    for (const key of JUDGE_ONLY_KEYS) {
+      if (step[key] !== undefined) {
+        errors.push({
+          path: `steps[${i}].${key}`,
+          code: "judge_key_without_judge_role",
+          message: `'${key}' is only allowed on an agent step with role: ${JUDGE_ROLE}.`,
+        });
+      }
+    }
+    return;
+  }
+
+  const declaredRoles = flow.roles ?? {};
+  if (!step.differs_from) {
+    errors.push({
+      path: `steps[${i}].differs_from`,
+      code: "judge_missing_independence",
+      message: "A judge node must name the roles it differs from.",
+    });
+  } else {
+    for (const role of new Set(step.differs_from)) {
+      if (role === JUDGE_ROLE || !Object.hasOwn(declaredRoles, role)) {
+        errors.push({
+          path: `steps[${i}].differs_from`,
+          code: "judge_invalid_independence",
+          message: `Independence reference '${role}' must be a declared role other than '${JUDGE_ROLE}'.`,
+        });
+      }
+    }
+  }
+
+  if (!step.reads) {
+    errors.push({
+      path: `steps[${i}].reads`,
+      code: "judge_missing_reads",
+      message: "A judge node must declare the earlier inputs it reads.",
+    });
+  } else {
+    const seenReads = new Set<string>();
+    step.reads.forEach((read, r) => {
+      const key = `${read.step}:${read.kind}`;
+      const target = flow.steps.find((candidate) => candidate.id === read.step);
+      if (seenReads.has(key)) {
+        errors.push({ path: `steps[${i}].reads[${r}]`, code: "judge_duplicate_read", message: `Duplicate read '${key}'.` });
+      } else if (!seenStepIds.includes(read.step) || !target) {
+        errors.push({
+          path: `steps[${i}].reads[${r}].step`,
+          code: "judge_invalid_read",
+          message: `Read target '${read.step}' must be a strictly earlier step.`,
+        });
+      } else if (!READ_KIND_TARGETS[read.kind]!.includes(target.type)) {
+        errors.push({
+          path: `steps[${i}].reads[${r}].kind`,
+          code: "judge_invalid_read",
+          message: `Read kind '${read.kind}' cannot target a '${target.type}' step.`,
+        });
+      }
+      seenReads.add(key);
+    });
+  }
+
+  if (!step.reason_codes) {
+    errors.push({
+      path: `steps[${i}].reason_codes`,
+      code: "judge_missing_reason_codes",
+      message: "A judge node must declare its closed reason-code subset.",
+    });
+  }
+}
 
 function checkForOperatorSyntax(
   obj: unknown,
@@ -302,6 +406,10 @@ export function validateFlowYaml(rawYaml: string): ValidationResult {
           }
         }
       }
+    }
+
+    if (step.type === "agent") {
+      validateJudgeNode(flow, step, i, seenStepIds, errors);
     }
 
     // Validate check step on_fail

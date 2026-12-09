@@ -18,7 +18,26 @@ import path from "node:path";
 import { AcpSession, type AcpAdapter } from "../acp-session.server.js";
 import type { DeckEvent } from "../deck-event.js";
 import { getHandoffOptionKeys, type StepSignals } from "./engine.js";
-import type { FlowDefinition, FlowStep } from "./types.js";
+import type { FlowDefinition, FlowJudgeReasonCode, FlowStep } from "./types.js";
+
+/** One persisted input a judge node declared in `reads` (slice 6 J2). Nothing else is sent. */
+export type FlowJudgeInput =
+  | { kind: "artefact"; step: string; attemptId: string; artefactId: string; sha256: string; text: string }
+  | { kind: "check"; step: string; attemptId: string; seq: number; hash: string; checkId: string; passed: boolean }
+  | { kind: "commit"; step: string; attemptId: string; headSha: string; baseSha?: string }
+  | { kind: "verdict"; step: string; attemptId: string; choiceKey: string; resolution: string };
+
+/** The explicit, bounded request a judge node receives through the adapter seam. */
+export interface FlowJudgeRequest {
+  /** Model profile ID resolved and pinned for this run (J3). */
+  profileId: string;
+  /** Token reservation committed with the judge intent; the call is bounded by it (J6). */
+  maxTokens: number;
+  /** Closed reason-code subset the verdict may use (J4). */
+  reasonCodes: readonly FlowJudgeReasonCode[];
+  /** Only the declared read inputs, resolved from the ledger and verified store. */
+  inputs: readonly FlowJudgeInput[];
+}
 
 export interface FlowStepAdapterContext {
   runId: string;
@@ -32,6 +51,8 @@ export interface FlowStepAdapterContext {
   previousOutputs: Readonly<Record<string, Readonly<Record<string, string>>>>;
   signal: AbortSignal;
   timeoutMs: number;
+  /** Present only for judge nodes; their `previousOutputs` is then empty. */
+  judge?: FlowJudgeRequest;
 }
 
 export type FlowStepAdapterResult =
@@ -48,6 +69,13 @@ export type FlowStepAdapterResult =
       verdict: string;
       note?: string;
       actorId?: string;
+    }
+  | {
+      kind: "judge";
+      /** Raw verdict; the engine validates it strictly and never trusts its shape. */
+      verdict: unknown;
+      /** Actual model usage, when the runtime reports it. */
+      tokensUsed?: number;
     };
 
 export interface FlowStepAdapter {
