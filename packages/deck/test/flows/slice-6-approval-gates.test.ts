@@ -328,12 +328,13 @@ describe("slice 6 standing approval: scope, gates, notices, resume, refusals", {
     const checkYaml = simpleGrantFlow("grant-expiry").replace("  - id: two\n    type: agent\n",
       "  - id: two\n    type: check\n    against: draft\n    run: [check_nonempty]\n");
     const expiryHash = writeCatalogueFlow(h, "grant-expiry", checkYaml);
-    const expiresAt = Date.now() + 1500;
+    const expiresAt = Date.now() + 4000;
     const grant = createGrant(h, { projectId, flowRef: "grant-expiry", flowHash: expiryHash,
       expiresAt: new Date(expiresAt).toISOString() });
     const res = await startUnderGrant(h, { runId: "expired", grantId: grant.grantId, flowRef: "grant-expiry",
       runOptions: {
         adapter: recordingAdapter(calls),
+        stepTimeoutMs: 30_000,
         onCheckRun: async ({ defaultPassed }: { defaultPassed: boolean }) => {
           while (Date.now() <= expiresAt + 50) await new Promise((r) => setTimeout(r, 50));
           return { passed: defaultPassed };
@@ -534,6 +535,9 @@ describe("slice 6 standing approval: scope, gates, notices, resume, refusals", {
     fs.writeFileSync(path.join(drafts, "grant-draft.yaml"), simpleGrantFlow("grant-draft"));
     await expect(attempt("r-draft", { flowRef: "grant-draft" })).rejects.toBeInstanceOf(FlowGrantIneligibleError);
     await expect(attempt("r-inline", { flowRef: "grant-inline" })).rejects.toMatchObject({ reason: "not_in_catalogue" });
+    // A catalogue file whose name differs from its flow name cannot be re-resolved on Resume.
+    writeCatalogueFlow(h, "grant-alias", yaml);
+    await expect(attempt("r-alias", { flowRef: "grant-alias" })).rejects.toMatchObject({ reason: "not_in_catalogue" });
     // Dynamic children: a subflow step never validates into the catalogue.
     writeCatalogueFlow(h, "grant-sub", simpleGrantFlow("grant-sub").replace("  - id: three\n    type: agent\n", "  - id: three\n    type: flow\n    flow: grant-simple\n"));
     await expect(attempt("r-sub", { flowRef: "grant-sub" })).rejects.toBeInstanceOf(FlowGrantIneligibleError);
@@ -566,7 +570,7 @@ describe("slice 6 standing approval: scope, gates, notices, resume, refusals", {
     await expect(attempt("r-changed")).rejects.toMatchObject({ reason: "not_in_catalogue" });
     expect(calls).toHaveLength(dispatched);
 
-    for (const runId of ["r-project", "r-new", "r-draft", "r-inline", "r-sub", "r-revoked", "r-expired"]) {
+    for (const runId of ["r-project", "r-new", "r-draft", "r-inline", "r-alias", "r-sub", "r-revoked", "r-expired"]) {
       const store = openFlowsStore(projectId, { dataRoot: h.dataRoot, readonly: true });
       try {
         expect(store.getRun(runId)).toBeNull();
