@@ -248,6 +248,10 @@ export interface JudgeSettlement {
   /** The private judgement.yaml, stored behind a store-minted privateRef (J4). */
   privateDetail: string;
   dispatched: boolean;
+  /** Public step status: `ok` for an accepted verdict, `failed` when unsupported, `skipped` at a rule stop. */
+  status: "ok" | "failed" | "skipped";
+  /** Measured dispatch wall time; 0 when nothing was dispatched or it is unknown. */
+  wallTimeMs: number;
 }
 
 function renderPrivateJudgement(fields: Record<string, unknown>): string {
@@ -279,6 +283,7 @@ export async function executeJudgeAttempt(params: {
     ruleFloor: ruleDecision.final, reservationTokens: reservation,
   });
 
+  let wallTimeMs = 0;
   const settle = (
     contribution: JudgeContribution,
     engineTokens: number,
@@ -288,6 +293,8 @@ export async function executeJudgeAttempt(params: {
     decision: combineJudgeOutcome(ruleDecision, contribution),
     engineTokens,
     dispatched,
+    status: contribution.kind === "verdict" ? "ok" : contribution.kind === "unsupported" ? "failed" : "skipped",
+    wallTimeMs,
     privateDetail: renderPrivateJudgement({
       unit: `${runId}/${step.id}/${attemptId}`, profile: pin?.profileId ?? null, ruleFloor: ruleDecision.final, ...detail,
     }),
@@ -310,12 +317,15 @@ export async function executeJudgeAttempt(params: {
     inputs,
   };
   let result: FlowStepAdapterResult;
+  const dispatchStart = Date.now();
   try {
     result = await params.dispatch(params.adapter, request);
   } catch (error) {
+    wallTimeMs = Math.max(0, Date.now() - dispatchStart);
     const failure = error instanceof Error && error.name === "StepTimeoutError" ? "timeout" : "dispatch_error";
     return unsupported(failure, reservation, true);
   }
+  wallTimeMs = Math.max(0, Date.now() - dispatchStart);
   params.onDispatched?.();
 
   if (result.kind !== "judge" || result.verdict === undefined || result.verdict === null) {
@@ -381,6 +391,8 @@ export function recoverJudgeIntent(intent: FlowJudgeIntentRow): JudgeSettlement 
     decision: combineJudgeOutcome(ruleDecision, floor === "stop" ? { kind: "skipped" } : { kind: "unsupported" }),
     engineTokens: mayHaveDispatched ? intent.reservation_tokens : 0,
     dispatched: false,
+    status: floor === "stop" ? "skipped" : "failed",
+    wallTimeMs: 0,
     privateDetail: renderPrivateJudgement({
       unit: `${intent.run_id}/${intent.step_id}/${intent.attempt_id}`,
       profile: intent.profile_id,

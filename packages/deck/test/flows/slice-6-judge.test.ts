@@ -9,6 +9,7 @@ import { combineJudgeOutcome, type JudgeContribution, type StepJudgementDecision
 import { importFlowProgress } from "../../app/lib/flows/importer.server.js";
 import { buildJudgeInputs, isJudgeStep, recoverJudgeIntent } from "../../app/lib/flows/judge.server.js";
 import { loadRunState } from "../../app/lib/flows/load-run.server.js";
+import { readFlowCardStream } from "../../app/lib/flows/reader.server.js";
 import {
   approveRun,
   planRun,
@@ -647,6 +648,39 @@ describe("slice 6 judge node", { timeout: 30_000 }, () => {
         expect(store.getJudgeIntents(runId).map((intent) => intent.attempt_id)).toEqual([judgeCalls[1]!.attemptId, judgeCalls[2]!.attemptId]);
       } finally {
         store.close();
+      }
+    });
+
+    it("shows the judge card's real tokens, wall time and status, charging tokens once", async () => {
+      prepare({ project: "p-ok" });
+      prepare({ project: "p-bad" });
+      const slowJudge: FlowStepAdapter = {
+        ...judge,
+        async dispatch(ctx) {
+          await new Promise((resolve) => setTimeout(resolve, 40));
+          return judge.dispatch(ctx);
+        },
+      };
+      const runWith = (project: string) =>
+        runFlow(project, runId, { dataRoot, workspaceRepoRoot: repoRoot, adapters: { builder, reviewer, judge: slowJudge } });
+      await expect(runWith("p-ok")).resolves.toMatchObject({ finalStatus: "finished" });
+      verdictFor = () => ({ outcome: "maybe" });
+      await expect(runWith("p-bad")).resolves.toMatchObject({ finalStatus: "waiting_decision" });
+
+      for (const [project, tokens, status, cardState] of [
+        ["p-ok", 120, "passed", "done"],
+        ["p-bad", 120, "failed", "failed"],
+      ] as const) {
+        const { events, state } = read(project);
+        const result = events.find((e) => e.type === "step_result" && e.stepId === "judge")!;
+        expect(result.type === "step_result" && result.data.tokensUsed).toBe(0);
+        expect(result.type === "step_result" && result.data.wallTimeMs).toBeGreaterThanOrEqual(30);
+        expect(result.type === "step_result" && result.data.outputs.status).toBe(status === "passed" ? "ok" : "failed");
+        expect(state.budgetUsed.tokens).toBe(100 + tokens);
+        const card = readFlowCardStream(project, runId, { dataRoot })!.stepCards.find((c) => c.stepId === "judge")!;
+        expect(card).toMatchObject({ tokensUsed: tokens, stepStatus: status, cardState });
+        expect(card.wallTimeMs).toBeGreaterThanOrEqual(30);
+        expect(readFlowCardStream(project, runId, { dataRoot })!.budget.tokensUsed).toBe(100 + tokens);
       }
     });
 

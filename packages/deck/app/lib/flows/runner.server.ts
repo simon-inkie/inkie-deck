@@ -1334,11 +1334,13 @@ export async function runFlow(
         (e.type === "step_result" || e.type === "step_failed" || e.type === "step_outcome_unknown") &&
         e.stepId === step.id && e.attemptId === attemptId);
       if (!hasOutcome) {
+        // Model usage is charged once, on the judgement's engineTokens; the step_result
+        // records the real status and wall time but no tokens, so nothing is counted twice.
         const head = findHead(runStore, runId);
         runStore.appendEvent({
           v: 1, runId, seq: head.seq + 1, eventId: nextEventId("ev_res", head.seq + 1), prev: head.hash, at: nowIso(),
           actor: "runner", type: "step_result", stepId: step.id, attemptId,
-          data: { outputs: { status: "ok" }, tokensUsed: 0, wallTimeMs: 1 },
+          data: { outputs: { status: settlement.status }, tokensUsed: 0, wallTimeMs: settlement.wallTimeMs },
         });
         fireCrash("K_AFTER_JUDGE_RESULT");
       }

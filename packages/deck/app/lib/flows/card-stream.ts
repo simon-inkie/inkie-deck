@@ -240,7 +240,11 @@ export function projectFlowCardStream(params: {
     const stepState = Object.hasOwn(state.stepStates, step.id)
       ? state.stepStates[step.id]
       : undefined;
-    const stepStatus = stepState?.status ?? "pending";
+    // A judge node whose verdict was unsupported records a failed status on its result.
+    const judgeFailed =
+      step.type === "agent" && step.role === "judge" &&
+      stepState?.status === "passed" && stepState.outputs["status"] === "failed";
+    const stepStatus = judgeFailed ? "failed" : (stepState?.status ?? "pending");
     const occurrence = stepState?.occurrence ?? 0;
     const rewindLabel =
       occurrence > 1
