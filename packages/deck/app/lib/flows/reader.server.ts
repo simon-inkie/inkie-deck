@@ -286,8 +286,10 @@ export function readFlowCardStream(
       readonly: true,
     });
     let hasRun = false;
+    let grantBound = false;
     try {
       hasRun = store.getRun(runId) !== null;
+      grantBound = hasRun && store.getGrantRun(runId) !== null;
     } finally {
       store.close();
     }
@@ -308,7 +310,11 @@ export function readFlowCardStream(
       events: loaded.events,
       state: loaded.state,
     });
-    return loaded.readOnly ? { ...stream, readOnly: true } : stream;
+    if (loaded.readOnly) return { ...stream, readOnly: true };
+    // Slice 6 G10: an interrupted grant-backed run (admitted, or running with no open gate, which
+    // includes an answer that is already durable) offers Resume through start-under-grant.
+    const interrupted = loaded.state.status === "approved" || loaded.state.status === "running";
+    return grantBound ? { ...stream, grantResumable: interrupted } : stream;
   } catch (err) {
     throw classifyReaderError(err);
   }
