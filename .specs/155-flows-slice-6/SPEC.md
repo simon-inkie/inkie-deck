@@ -90,3 +90,22 @@ pnpm -C packages/deck exec vitest run test/flows/slice-6-judge.test.ts test/flow
 
 - Recorded maintainer decision on J1: separate `agent` node with `role: judge` and `differs_from` (Option A), flagging J4 and J6 alignment before judge implementation.
 - Recorded maintainer decision on G3: include same-user operator-verification controls for grant creation, configurable to enable or disable.
+
+### 2026-12-09: Judge implementation (J1 to J7)
+
+- Aligned J4 and J6 with the J1 separate-node decision: the closed verdict
+  `{ outcome, reason, confidence, evidence, stopItem? }` comes from the judge
+  node's own attempt, and the intent, rule floor and reservation sit on that
+  attempt, not on the reviewed step.
+- Node-level `differs_from` is a list of declared role names. The runner also
+  refuses a judge adapter that shares an identity with any of them.
+- The public judgement keeps `final`, `ruleHits`, `reasonCodes`,
+  `engineTokens` and a store-minted `privateRef`. Reason text, confidence,
+  evidence and `stopItem` live in the private `judgement.yaml` detail. A
+  stop-list item raises the outcome to at least `decide`.
+- The profile and its reservation are pinned per run at first start. Usage
+  above the reservation takes the J5 path and charges the reservation.
+- A crash between `step_started` and the intent row keeps the existing K1
+  stop, since nothing was dispatched.
+- G8 dependency: reservations are checked against the pinned flow budget;
+  grant ceilings follow in Part 2.
