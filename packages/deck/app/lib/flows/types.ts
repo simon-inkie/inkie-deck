@@ -191,6 +191,9 @@ export const FlowRuleHitSchema = z.enum([
   "on_return_rewind",
   "unanswered_expired",
   "decision_dismissed",
+  // Slice 6 judge node hits: the model raised the outcome, or the engine floored a failed judgement
+  "judge_verdict",
+  "unsupported_judgement",
 ]);
 export type FlowRuleHit = z.infer<typeof FlowRuleHitSchema>;
 
@@ -243,8 +246,58 @@ export const FlowReasonCodeSchema = z.enum([
   "rule_floor",
   "off_track",
   "other",
+  // Slice 6: reserved for the engine when a judge verdict cannot be trusted (never model-authored)
+  "unsupported_judgement",
 ]);
 export type FlowReasonCode = z.infer<typeof FlowReasonCodeSchema>;
+
+/** Reason codes a judge verdict may carry: the closed set minus engine-reserved codes. */
+export const FlowJudgeReasonCodeSchema = FlowReasonCodeSchema.exclude(["unsupported_judgement"]);
+export type FlowJudgeReasonCode = z.infer<typeof FlowJudgeReasonCodeSchema>;
+
+export const FLOW_JUDGE_MAX_READS = 16;
+export const FLOW_JUDGE_MAX_EVIDENCE = 16;
+export const FLOW_JUDGE_MAX_REASON_TEXT = 2000;
+/** Slice 6 initial acceptance bar: verdicts below this confidence take the unsupported path. */
+export const FLOW_JUDGE_MIN_CONFIDENCE = 0.8;
+
+export const FlowJudgeReadKindSchema = z.enum(["artefact", "check", "commit", "verdict"]);
+export type FlowJudgeReadKind = z.infer<typeof FlowJudgeReadKindSchema>;
+
+/**
+ * Evidence a judge verdict cites. Every reference must resolve against the persisted
+ * inputs declared by the judge node's `reads` (J4).
+ */
+export const FlowJudgeEvidenceSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("artefact"), artefactId: FlowIdSchema, sha256: FlowSha256Schema }).strict(),
+  z.object({ kind: z.literal("check"), seq: z.number().int().positive(), hash: FlowSha256Schema }).strict(),
+  z
+    .object({
+      kind: z.literal("file"),
+      commit: FlowGitShaSchema,
+      path: FlowSafePathSchema,
+      line: z.number().int().positive(),
+    })
+    .strict(),
+]);
+export type FlowJudgeEvidence = z.infer<typeof FlowJudgeEvidenceSchema>;
+
+/** The closed verdict a judge node returns (J4, aligned with the separate-node decision). */
+export const FlowJudgeVerdictSchema = z
+  .object({
+    outcome: z.enum(["continue", "notify", "decide", "stop"]),
+    reason: z
+      .object({
+        code: FlowJudgeReasonCodeSchema,
+        text: z.string().max(FLOW_JUDGE_MAX_REASON_TEXT).optional(),
+      })
+      .strict(),
+    confidence: z.number().finite().min(0).max(1),
+    evidence: z.array(FlowJudgeEvidenceSchema).max(FLOW_JUDGE_MAX_EVIDENCE),
+    stopItem: z.number().int().min(1).max(6).optional(),
+  })
+  .strict();
+export type FlowJudgeVerdict = z.infer<typeof FlowJudgeVerdictSchema>;
 
 export const FlowJudgementDataSchema = z
   .object({
@@ -573,11 +626,24 @@ export interface BaseStep {
   rules?: FlowRuleEntry[];
 }
 
+export interface FlowJudgeReadRef {
+  step: string;
+  kind: FlowJudgeReadKind;
+}
+
 export interface AgentStep extends BaseStep {
   type: "agent";
   role?: string;
   prompt?: string;
   outputs?: string[];
+  /** Judge nodes only (`role: judge`): roles the judge must be independent of. */
+  differs_from?: string[];
+  /** Judge nodes only: the persisted inputs the judge may read. */
+  reads?: FlowJudgeReadRef[];
+  /** Judge nodes only: the closed subset of reason codes a verdict may use. */
+  reason_codes?: FlowJudgeReasonCode[];
+  /** Judge nodes only: configured model profile ID overriding the project default. */
+  model?: string;
 }
 
 export interface CheckStep extends BaseStep {
