@@ -45,14 +45,15 @@ record each start, and route human decisions through the inbox.
 
 Run the named cases above in `test/flows/slice-6-judge.test.ts`,
 `test/flows/slice-6-approval.test.ts` (G1 to G3, G6 to G8) and
-`test/flows/slice-6-approval-gates.test.ts` (G4, G5, G9 to G11) against synthetic flow definitions,
+`test/flows/slice-6-approval-gates.test.ts` (G4, G5, G9 to G11) and
+`test/flows/slice-6-approval-ui.test.tsx` (stream approval and Resume) against synthetic flow definitions,
 recorded evidence, temporary stores and worktrees, fake adapters and a fixture
 inbox. Exercise the real flow action, runner, replay and projection boundaries.
 Apply and reverse each deliberate failure in isolation. Use no live agents,
 provider calls or external writes.
 
 ```sh
-pnpm -C packages/deck exec vitest run test/flows/slice-6-judge.test.ts test/flows/slice-6-approval.test.ts test/flows/slice-6-approval-gates.test.ts
+pnpm -C packages/deck exec vitest run test/flows/slice-6-judge.test.ts test/flows/slice-6-approval.test.ts test/flows/slice-6-approval-gates.test.ts test/flows/slice-6-approval-ui.test.tsx
 ```
 
 ## Follow-ups
@@ -154,6 +155,9 @@ pnpm -C packages/deck exec vitest run test/flows/slice-6-judge.test.ts test/flow
   ID, approval sequence and hash; it uses step `flow` and reason
   `standing_approval`. Committed notices are delivered before each dispatch
   on a grant run, and a failure stops the start until a retry delivers it.
+  The missing-claim and unanswered paths record their notices as ledger
+  `judgement(final: notify)` events, so this replay covers them by
+  construction; the proofs exercise the approval notice and one step notice.
 - G10: `check_result` carries an optional bounded `errorClass`
   (`unclassified` when out of shape); same-check counts are rebuilt from the
   ledger, counting all prior failures when any lacks a class. Resume is an
@@ -161,14 +165,17 @@ pnpm -C packages/deck exec vitest run test/flows/slice-6-judge.test.ts test/flow
   running grant run, including one with a durable answer.
 - G11: eligibility is re-resolved from the catalogue on every start and
   retry, never from the ledger `source`. Drafts, inline YAML and unknown
-  references are `not_in_catalogue`. Inbox-file answers on grant runs count
+  references, and a catalogue file whose name differs from its `flow:` name
+  (the run records `flow.flow`, so Resume could not re-resolve it), are
+  `not_in_catalogue`. Inbox-file answers on grant runs count
   as unanswered; the card is posted for routing only.
 - Deliberate failures: each applied alone, red, restored, green. G6 has no
   named failure; dropping the loopback refusal was used. G2 and G8 have a
   second barrier (missing binding conflict; the store's ceiling rule), so
   their red shows the first barrier gone, not an unguarded dispatch.
-- Gaps: the dev server load context carries no peer port, so the runtime
-  probe refuses all grant operations there; only `DECK_PTY_SESSION_ID`
+- Gaps: the dev server load context carries no peer port, and the runtime
+  probe reads `/proc` (Linux only), so grant operations are refused on the
+  dev server and on macOS or Windows; only `DECK_PTY_SESSION_ID`
   marks a Deck runtime (ACP-launched runtimes are not yet marked); runtime
   permission requests are unchanged; a revocation that commits between the
   pre-retention check and the retaining commit is caught at the next
