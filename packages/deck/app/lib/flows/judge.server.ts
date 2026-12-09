@@ -114,43 +114,50 @@ function isReviewedOutcomeRecorded(events: readonly FlowEvent[], stepId: string,
   );
 }
 
+export type JudgeInputsResult =
+  | { ok: true; inputs: FlowJudgeInput[] }
+  | { ok: false; failure: "inputs_unrecorded" | "artefact_oversized" };
+
 /**
- * Build the judge's inputs from its declared reads only (J1, J2). Returns null when a read
- * step has no recorded outcome yet or a declared input cannot be verified, so the judge is
- * never dispatched against an unrecorded or unverifiable outcome.
+ * Build the judge's inputs from its declared reads only (J1, J2). Fails when a read step has
+ * no recorded outcome yet or a declared input cannot be verified, so the judge is never
+ * dispatched against an unrecorded or unverifiable outcome. An artefact larger than the
+ * bound fails closed rather than being clipped under its full SHA-256.
  */
 export function buildJudgeInputs(params: {
   store: FlowsStore;
   runId: string;
   step: JudgeStep;
   events: readonly FlowEvent[];
-}): FlowJudgeInput[] | null {
+}): JudgeInputsResult {
+  const unrecorded = { ok: false, failure: "inputs_unrecorded" } as const;
   const { store, runId, step, events } = params;
   const rowHashBySeq = new Map(store.getEvents(runId).map((row) => [row.seq, row.hash]));
   const inputs: FlowJudgeInput[] = [];
   for (const read of step.reads ?? []) {
     const attemptId = latestAttemptId(events, read.step);
-    if (!attemptId || !isReviewedOutcomeRecorded(events, read.step, attemptId)) return null;
+    if (!attemptId || !isReviewedOutcomeRecorded(events, read.step, attemptId)) return unrecorded;
     const mine = events.filter((ev) => "attemptId" in ev && ev.stepId === read.step && ev.attemptId === attemptId);
     if (read.kind === "artefact") {
       const recorded = mine.filter((ev) => ev.type === "artefact_recorded");
-      if (recorded.length === 0) return null;
+      if (recorded.length === 0) return unrecorded;
       for (const ev of recorded) {
         if (ev.type !== "artefact_recorded") continue;
         const bytes = store.readVerifiedArtefact(runId, ev.data.sha256);
-        if (!bytes) return null;
+        if (!bytes) return unrecorded;
+        if (bytes.byteLength > MAX_ARTEFACT_TEXT_BYTES) return { ok: false, failure: "artefact_oversized" };
         inputs.push({
           kind: "artefact", step: read.step, attemptId, artefactId: ev.data.artefactId, sha256: ev.data.sha256,
-          text: bytes.subarray(0, MAX_ARTEFACT_TEXT_BYTES).toString("utf8"),
+          text: bytes.toString("utf8"),
         });
       }
     } else if (read.kind === "check") {
       const checks = mine.filter((ev) => ev.type === "check_result");
-      if (checks.length === 0) return null;
+      if (checks.length === 0) return unrecorded;
       for (const ev of checks) {
         if (ev.type !== "check_result") continue;
         const hash = rowHashBySeq.get(ev.seq);
-        if (!hash) return null;
+        if (!hash) return unrecorded;
         inputs.push({
           kind: "check", step: read.step, attemptId, seq: ev.seq, hash, checkId: ev.data.checkId, passed: ev.data.passed,
         });
@@ -158,18 +165,18 @@ export function buildJudgeInputs(params: {
     } else if (read.kind === "commit") {
       const result = mine.find((ev) => ev.type === "step_result");
       const headSha = result?.type === "step_result" ? result.data.outputs.head_sha : undefined;
-      if (!headSha || result?.type !== "step_result") return null;
+      if (!headSha || result?.type !== "step_result") return unrecorded;
       const baseSha = result.data.outputs.base_sha;
       inputs.push({ kind: "commit", step: read.step, attemptId, headSha, ...(baseSha ? { baseSha } : {}) });
     } else {
       const returned = mine.find((ev) => ev.type === "handoff_returned");
-      if (returned?.type !== "handoff_returned") return null;
+      if (returned?.type !== "handoff_returned") return unrecorded;
       inputs.push({
         kind: "verdict", step: read.step, attemptId, choiceKey: returned.data.choiceKey, resolution: returned.data.resolution,
       });
     }
   }
-  return inputs;
+  return { ok: true, inputs };
 }
 
 export type FileLineResolver = (commit: string, filePath: string, line: number) => Promise<boolean>;
@@ -222,6 +229,7 @@ export type JudgeFailure =
   | "unresolved_profile"
   | "missing_adapter"
   | "inputs_unrecorded"
+  | "artefact_oversized"
   | "timeout"
   | "dispatch_error"
   | "missing_response"
@@ -290,8 +298,9 @@ export async function executeJudgeAttempt(params: {
   if (ruleDecision.final === "stop") return settle({ kind: "skipped" }, 0, false, { skipped: "rule_stop" });
   if (!pin) return unsupported("unresolved_profile", 0, false);
   if (!params.adapter) return unsupported("missing_adapter", 0, false);
-  const inputs = buildJudgeInputs({ store, runId, step, events: params.events });
-  if (!inputs) return unsupported("inputs_unrecorded", 0, false);
+  const built = buildJudgeInputs({ store, runId, step, events: params.events });
+  if (!built.ok) return unsupported(built.failure, 0, false);
+  const { inputs } = built;
 
   const request: FlowJudgeRequest = {
     profileId: pin.profileId,

@@ -232,8 +232,8 @@ describe("slice 6 judge node", { timeout: 30_000 }, () => {
         // The review has returned its verdict but its outcome is not yet judged.
         const beforeOutcome = events.slice(0, reviewJudgement.seq - 1);
         expect(beforeOutcome.some((e) => e.type === "handoff_returned" && e.stepId === "review")).toBe(true);
-        expect(buildJudgeInputs({ store, runId, step, events: beforeOutcome })).toBeNull();
-        expect(buildJudgeInputs({ store, runId, step, events })).not.toBeNull();
+        expect(buildJudgeInputs({ store, runId, step, events: beforeOutcome })).toEqual({ ok: false, failure: "inputs_unrecorded" });
+        expect(buildJudgeInputs({ store, runId, step, events })).toMatchObject({ ok: true });
       } finally {
         store.close();
       }
@@ -263,6 +263,28 @@ describe("slice 6 judge node", { timeout: 30_000 }, () => {
       await expect(runFlow(projectId, runId, { dataRoot, adapters: { builder, reviewer, judge: twin } }))
         .rejects.toThrow(FlowRoleConflictError);
       expect(judgeCalls).toHaveLength(0);
+    });
+
+    it("fails closed on an artefact over the input bound instead of clipping it", async () => {
+      prepare();
+      const bigBuilder: FlowStepAdapter = {
+        ...builder,
+        async dispatch(ctx) {
+          const res = await builder.dispatch(ctx);
+          return res.kind === "agent" ? { ...res, artifactBytes: Buffer.alloc(65_537, 0x61) } : res;
+        },
+      };
+      await expect(runFlow(projectId, runId, { dataRoot, adapters: { builder: bigBuilder, reviewer, judge } }))
+        .resolves.toMatchObject({ finalStatus: "waiting_decision" });
+      expect(judgeCalls).toHaveLength(0);
+      const judgement = judgementsFor(read().events, "judge")[0]!;
+      expect(judgement.data).toMatchObject({ final: "decide", reasonCodes: ["unsupported_judgement"], engineTokens: 0 });
+      const store = openFlowsStore(projectId, { dataRoot, readonly: true });
+      try {
+        expect(store.getPrivateDetail(runId, judgement.privateRef!)).toContain("failure: artefact_oversized");
+      } finally {
+        store.close();
+      }
     });
 
     it("bounds the call with the step timeout and cancels it", async () => {
