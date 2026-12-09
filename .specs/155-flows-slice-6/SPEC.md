@@ -207,3 +207,9 @@ pnpm -C packages/deck exec vitest run test/flows/slice-6-judge.test.ts test/flow
   `end: done` answer) stops it instead. Branch retention follows the
   committed result rather than a separate read. Decision and handoff results
   record a person's answer and are not checked.
+
+### 2026-12-09: Part 2 review pass 2 fix (R2-3)
+
+- R2-3: an inbox Answer on a grant gate clears the card only when its own
+  answer settled the gate; an expired gate returns 409 and keeps the card
+  open, while the resumed run still records the expiry and its stop.

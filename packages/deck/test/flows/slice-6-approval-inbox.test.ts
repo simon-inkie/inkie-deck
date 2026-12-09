@@ -53,6 +53,7 @@ describe("slice 6 grant gate cards answered from the inbox", { timeout: 60_000 }
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     vi.unstubAllEnvs();
     h.cleanup();
   });
@@ -111,5 +112,24 @@ describe("slice 6 grant gate cards answered from the inbox", { timeout: 60_000 }
 
     // A replayed Answer for the settled gate is refused, not re-applied.
     expect((await post({ intent: "answer", decisionId: handoffId, answerKey: "go" })).status).toBe(409);
+  });
+
+  it("R2-3: an Answer after the gate expired returns 409, keeps the card open and still records the expiry", async () => {
+    const yaml = gatedFlow.replace("steps:\n", "on_unanswered:\n  after_hours: 1\n  outcome: stop\nsteps:\n");
+    const hash = writeCatalogueFlow(h, "grant-gated", yaml);
+    const grant = createGrant(h, { projectId, flowRef: "grant-gated", flowHash: hash });
+    await expect(startUnderGrant(h, { runId: "expiring", grantId: grant.grantId, flowRef: "grant-gated" }))
+      .resolves.toMatchObject({ finalStatus: "waiting_decision" });
+    const active = loadRunState(projectId, "expiring", { dataRoot: h.dataRoot }).state.activeHandoff!;
+    expect(active.expiresAt).toBeDefined();
+
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.parse(active.expiresAt!) + 60_000 });
+    const late = await post({ intent: "answer", decisionId: active.handoffId, answerKey: "go" });
+    expect(late.status).toBe(409);
+    expect((await gateCard(active.handoffId)).card?.answered).toBeFalsy();
+    const after = loadRunState(projectId, "expiring", { dataRoot: h.dataRoot });
+    expect(after.events.some((e) => e.type === "handoff_returned" && e.data.resolution === "answered")).toBe(false);
+    expect(after.events.some((e) => e.type === "handoff_returned" && e.data.resolution === "expired")).toBe(true);
+    expect(after.state.status).toBe("stopped");
   });
 });

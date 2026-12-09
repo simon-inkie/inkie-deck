@@ -847,6 +847,12 @@ export async function answerGrantGateCardFromInbox(params: {
     ...(params.inbox ? { inbox: params.inbox } : {}),
     ...(params.runOptions ? { runOptions: params.runOptions } : {}),
   });
+  // R2-3: decide also resumes the run when the choice was not accepted (an expired gate), so its
+  // expiry handling is recorded; only an answer that actually settled this gate clears the card.
+  const settledAnswer = loadRunState(projectId, runId, { dataRoot: params.dataRoot }).events.some((e) =>
+    e.type === "handoff_returned" && e.data.handoffId === handoffId
+    && e.data.resolution === "answered" && e.data.choiceKey === choiceKey);
+  if (!settledAnswer) throw new FlowDecisionConflictError();
   await params.repo.answerCard(params.agentName, params.participantName, params.decisionId, choiceKey);
   return { settled: true, projectId, runId };
 }
