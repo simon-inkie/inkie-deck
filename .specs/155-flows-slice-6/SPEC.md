@@ -1,0 +1,92 @@
+# #155: Flows slice 6, judge and standing approval
+
+- Issue: #155
+- Branch: `155-flows-slice-6-spec`
+- Started: 2026-11-29
+
+## TL;DR
+
+Add raise-only model judgement and let a local action start a run under a
+human's standing approval for one exact flow hash. Keep spending bounded,
+record each start, and route human decisions through the inbox.
+
+## Scope
+
+### Judge
+
+- **J1.** Decided (2026-12-07): use a separate `agent` node with `role: judge` and `differs_from`, per the judge skill's Deck flows binding (section 6). It runs after the reviewer returns, consumes its own step, emits a closed verdict and optional stop-item code, and leaves a private `judgement.yaml` for the engine's deterministic rules. Because J4 and J6 below were written for the per-step option, align J4 (closed verdict, optional stop-item code) and J6 (intent sits on the judge's own step) with the separate-node shape before implementation. Test: judge placement fixture checks the chosen order and attempts. Deliberate failure: dispatch the judge before the reviewed outcome is recorded. (`engine.ts:242`, `adapter.server.ts:53`, #155)
+- **J2.** Decided: use the existing `FlowStepAdapter` seam with an explicit judge request and result. Inject a fixture adapter, send only the declared read inputs and apply the existing timeout and cancellation pattern. Central model configuration #176 can follow independently. Test: adapter invocation fixture records the role and bounded request. Deliberate failure: forward an undeclared output. (`adapter.server.ts:23`, `adapter.server.ts:53`, `adapter.server.ts:380`)
+- **J3.** Decided: keep one server-owned default light model profile in local project flow settings. A node's `model:` can override it with a configured profile ID. Pin the resolved ID for the run, including on resume. An unresolved profile takes the J5 failure path. Test: profile fixture compares defaults across two projects, an override and a resume after a settings change. Deliberate failure: ignore the node override. (`adapter.server.ts:27`, #176)
+- **J4.** Decided: validate `{ outcome, reason, confidence, evidence }` strictly. `reason` carries a code from the node's subset of `FlowReasonCodeSchema` and optional private text. Require finite confidence from 0 to 1, initially accepting 0.8 and above. Resolve every evidence reference against the attempt's declared, persisted inputs: an artefact ID and verified SHA-256, a check event sequence and ledger hash, or a file and line at the recorded commit. The public judgement carries `final`, `ruleHits`, `reasonCodes`, `engineTokens` and any store-minted `privateRef`. Store reason text, evidence and confidence in private details. Reserve `unsupported_judgement` for the engine and retain the existing successful `continue` envelope. Test: evidence and projection fixture includes a planted private reason and an invalid reference. Deliberate failure: skip the reference resolver. (`types.ts:197`, `types.ts:249`, `types.ts:380`, `store.server.ts:314`, `store.server.ts:1123`, `store.server.ts:2778`)
+- **J5.** Decided: combine limits and rules with the model and any safety raise at the monotonic floor, ordered `continue < notify < decide < stop`. Timeout, malformed or missing response, low confidence or unresolved evidence contributes at least `decide` with `unsupported_judgement`. A `stop` stays `stop`. Apply the combined result before choosing a transition, clearing rewinds and reruns at `decide` or `stop`. Test: outcome property fixture checks all ranks with each failure mode. Deliberate failure: replace the maximum with the model outcome. (`engine.ts:498`)
+- **J6.** Decided: commit one local judge intent per attempt with the rule floor and a token reservation before dispatch, outside deterministic event batches. Bound the call by that reservation and skip dispatch at a hard stop or ceiling. Settle once with actual usage in `judgement.engineTokens`, or charge the reservation if usage is unknown. Replay charges the recorded judgement once. If an intent survives without a judgement, recover to at least `decide` with `unsupported_judgement` and preserve a recorded `stop`. Never invoke the model again for that intent. Test: interrupted-judge fixture kills after invocation and before judgement, then resumes twice. Deliberate failure: dispatch again from the unresolved intent. (`types.ts:249`, `store.server.ts:330`, `store.server.ts:420`, `replay.ts:340`, `replay.ts:392`)
+- **J7.** Decided: following J1's separate-node decision, validate `role: judge`, `differs_from` independence references, bounded typed read references, closed reason codes and an optional bounded profile ID on the agent schema at the existing YAML boundary. Existing definitions remain valid. Test: validator golden fixtures include old flows, valid judge agent nodes and malformed judge definitions. Deliberate failure: accept an unknown judge key or missing independence reference. (`validator.ts:56`, `validator.ts:97`, `validator.ts:121`)
+
+### Standing approval
+
+- **G1.** Decided: keep grants in a project-local `flows.db` table across runs. A grant has a store-minted opaque ID, project ID, exact flow hash, allowed outcomes, budget, optional expiry and revocation state. Grant revocation commits under its own short lock, independent of the run owner lock. Projection exports only the run's approval envelope in G2. Test: grant store and projection fixture reopens the database and exports a run. Deliberate failure: include the grant record in the export. (`store.server.ts:1438`, `runner.server.ts:1140`, `store.server.ts:1444-1447`, `.specs/155-flows-slice-4/SPEC.md:28`)
+- **G2.** Decided: extend `flow_approved` with a strict standing approval variant `{ flowHash, by: standing_approval, scope: <opaque grant id> }`, emitted by the runner. Preserve the legacy human payload and exact-pin validation. Import validates the envelope and displays recorded approval in read-only history without a local grant. Test: approval ledger fixture round-trips both variants and refuses legacy mutations, free-text scope and execution after import. Deliberate failure: allow import to start a grant-backed run. (`types.ts:63`, `store.server.ts:758`, `.specs/155-flows-slice-4/SPEC.md:22`)
+- **G3.** <a name="g3"></a>Decided (2026-12-07): include same-user operator-verification controls (per-operation out-of-band confirmation for grant creation), configurable so an operator can enable or disable them (enabled by default; disabling explicitly accepts and documents the same-user OS shell limit). Existing approve, decide and preanswer paths prove no person: they accept a loopback request with no Origin header (`request-origin.server.ts:34`) and stamp `human` (`ui-actions.server.ts:453`, `store.server.ts:1857`). Grant creation and revocation, `start-under-grant`, and answers to grant-run gates and inbox cards stay disabled until verified operator identity handling is in place. A caller-supplied `actorId`, loopback or same-origin is never proof. The boundary must always hold against remote callers, cross-origin callers and Deck-launched runtimes, regardless of whether the same-user confirmation control is enabled or disabled. Revocation commits under G1's short lock. The runner rechecks the grant under G4 before each dispatch and before retaining the result. A successful revocation bars later dispatch and scoped outcome publication. Settle any already-dispatched attempt and stop the run before its next action. Test: identity and revocation fixture covers Deck-launched runtime, remote and cross-origin refusals, same-user confirmation enabled and disabled modes, plus revocation during dispatch. Deliberate failure: accept a caller-supplied `actorId` as human proof. (`api.flows.tsx:295`, `ui-actions.server.ts:401`, `request-origin.server.ts:8`, `request-origin.server.ts:54`, #155)
+- **G4.** Decided: v1 grant outcomes are the closed set `local_commit_ready_for_review`. A run may retain a local branch commit and finish at a ready-to-review diff. Push, merge, send and deploy stay human. Recheck the exact hash, project, allowed outcome, revocation and expiry at admission, resume, each dispatch and before retaining the result. Order revocation and dispatch admission so a committed revocation blocks further work. Test: scope fixture verifies local branch retention and blocks out-of-scope effects. Deliberate failure: remove the pre-dispatch expiry check. (`worktree.server.ts:338`, #155)
+- **G5.** Decided: a grant-backed run may reach an `always: decide` step and wait there for a fresh human answer from a verified operator under [G3](#g3). The existing `decideFlowFromUi` path stamps `human` without verifying that identity. Standing approval and pre-answers confer no authority at that gate. An unanswered gate cannot advance the flow. Test: assert the store refuses a live-only pre-answer save (`store.server.ts:776`). Then use a synthetic ledger already carrying a saved event to assert that the `always: decide` guard refuses to apply the saved answer (`decisions.ts:132`). The ticket-to-PR fixture reaches `ready` and stays waiting until a verified operator answers. Deliberate failure: allow the saved choice to settle `always: decide`. (`decisions.ts:55`, `runner.server.ts:595`, `.specs/155-flows-slice-5/SPEC.md:36`)
+- **G6.** Decided: option A, add a local, same-origin `start-under-grant` POST action alongside Start. Check direct loopback and the existing same-origin guard. The action selects an existing grant and its exact eligible catalogue definition. Trigger sources go to slice 7. (`api.flows.tsx:252`, `request-origin.server.ts:8`, `validator.ts:109`, #155)
+- **G7.** Decided: use the stable project and run ID as the delivery key. Validate the grant and atomically bind that key to the grant ID, pin and approval before dispatch. Identical retries return the same run and can recover pending delivery. Conflicting reuse is refused. Test: duplicate-start fixture races two requests and retries after commit before response. Deliberate failure: make an identical retry allocate a fresh run ID. (`runner.server.ts:400`, `store.server.ts:1641`)
+- **G8.** Decided: apply the grant ceiling per run. Persist the lower of each pinned flow and grant limit at admission. Update `run_started` validation to accept a budget at most the pinned budget per dimension for `standing_approval` and require equality otherwise (`store.server.ts:791-795`). Replay and the stream read the recorded budget (`replay.ts:218`, `card-stream.ts:340`). Use that budget for dispatch reservations, including J6. Stop with `ceiling_reached` if the next action exceeds it. A completed run may use its last reserved unit. Test: budget fixture starts two runs under one grant and resumes the first at its ceiling. An import fixture has a lowered ceiling and no local grant and checks replay and stream totals against the recorded budget. Deliberate failure: use the uncapped flow budget at resume. (`runner.server.ts:2127`)
+- **G9.** Decided: each accepted unattended start records `flow_approved`, shows standing approval in the stream and posts one inbox `notify` card linked to the approval's run ID, sequence and hash. Wire the inbox target and extend D7 replay with a deterministic card ID based on the approval, without inventing a step judgement. Retry failed delivery before further dispatch. The grant path requires delivery of committed notifications on the missing-claim and unanswered paths before moving on. Test: notice recovery fixture fails the start notice write after approval, retries twice and exercises the affected step notices. Deliberate failure: omit replay of the committed approval. (`runner.server.ts:462`, `runner.server.ts:1232`, `runner.server.ts:2926`, `ui-actions.server.ts:432`, `.specs/155-flows-d7-notify-replay/SPEC.md:24`)
+- **G10.** Decided: require interrupted decision resume and durable same-check failure counts before unattended runs (`.specs/155-flows-slice-3/SPEC.md:107`). Expose Resume for interrupted grant runs, including when an answer is already durable. Settle that answer once. Persist a bounded `errorClass` on check failure and reconstruct same-check failure counts from the ledger. When a legacy record lacks `errorClass`, count all prior failures for that check (`runner.server.ts:3380`). Recheck the grant before further dispatch. Recovery uses an explicit Resume or an identical start retry. Test: restart fixture crashes after a durable answer, settles it once and reaches the same repeated-check limit as an uninterrupted run. Deliberate failure: reset the failure count on resume. (`api.flows.tsx:313`, `ui-actions.server.ts:451`, `runner.server.ts:1338`, `runner.server.ts:3371`)
+- **G11.** Decided: refuse wrong project, changed hashes, new or unapproved definitions, saved or inline editor submissions, dynamic children and expired or revoked grants (G4). Resolve provenance on the server from the eligible catalogue. Refuse each protected dispatch in G4. Route unattended `decide` to a human inbox card using the existing head binding and offered choices, or `retry` and `stop` when absent. Inbox answers require a verified operator under [G3](#g3), including when submitted through `decideFlowFromUi`. Existing runtime permission requests still require a person. Test: refusal and routing fixture checks each refusal for zero forbidden dispatches and follows an inbox answer. Deliberate failure: treat ledger `source: project` as proof of eligibility. (`ui-actions.server.ts:263`, `decisions.ts:55`, #155)
+
+### Out of scope
+
+- Trigger sources move to slice 7 so the local start action can deliver standing approval without a trigger dispatcher (#155).
+- Live runtimes and live model measurement wait for slice 3b. Agents answering `decide`, protected effects and cross-machine continuation are outside this slice. (`.specs/155-flows-slice-3/SPEC.md:31`, #155)
+
+## Test plan
+
+Run the named cases above in `test/flows/slice-6-judge.test.ts` and
+`test/flows/slice-6-grants.test.ts` against synthetic flow definitions,
+recorded evidence, temporary stores and worktrees, fake adapters and a fixture
+inbox. Exercise the real flow action, runner, replay and projection boundaries.
+Apply and reverse each deliberate failure in isolation. Use no live agents,
+provider calls or external writes.
+
+```sh
+pnpm -C packages/deck exec vitest run test/flows/slice-6-judge.test.ts test/flows/slice-6-grants.test.ts
+```
+
+## Follow-ups
+
+- Align J4 (closed verdict, optional stop-item code) and J6 (intent on the judge's own step) with the J1 separate-node decision before judge implementation, and specify the G3 configurable confirmation setting before enabling grant management.
+- After slice 3b, compare rules-only and judged runs on the same #179 fixture
+  and base. Record tokens per accepted result, loops, correct and missed
+  escalations, false alarms, repro on base and head, human time and replay
+  agreement. Require zero false passes, at least as many correct escalations
+  and fewer false alarms (#179).
+
+## Progress log
+
+### 2026-11-29: Specify slice 6
+
+- Recorded the judge and standing-approval contracts, open decisions and
+  fixture proofs.
+
+### 2026-11-29: Independent review round
+
+- R1-1 human identity unverified (G3, G5, G11) fixed in 15d76b3.
+- R1-2 judge choice vs downstream contracts (J1) fixed in 15d76b3.
+- R1-3 G5 negative control fixed in 15d76b3.
+- R1-4 revocation lock fixed in 15d76b3.
+- R1-5 portable budget validation (G8) fixed in 15d76b3.
+- R1-6 G10 failure classes fixed in 15d76b3.
+- R1-7 citations fixed in 15d76b3.
+- Dangling references and the stale "Commit pending" line fixed in 15d76b3.
+
+### 2026-11-29: Devin review round
+
+- J1 wording, G11 wording and this log entry fixed in the next commit.
+- The missing DCO sign-offs on the first two commits are with the owner.
+
+### 2026-12-07: Maintainer decisions recorded (J1, G3)
+
+- Recorded maintainer decision on J1: separate `agent` node with `role: judge` and `differs_from` (Option A), flagging J4 and J6 alignment before judge implementation.
+- Recorded maintainer decision on G3: include same-user operator-verification controls for grant creation, configurable to enable or disable.
