@@ -327,25 +327,65 @@ describe("slice 6 standing approval: grants, ledger, identity, start, budget", {
       expect(local.confirm({ operation: "grant_create", digest, challengeId, code })).toBe(true);
       expect(local.confirm({ operation: "grant_create", digest, challengeId, code })).toBe(false);
 
-      // A synthetic /proc tree: port 0xD431 maps to inode 777 owned by pid 42 (child of 7).
+    });
+
+    it("local probe attributes only the caller's own socket tuple and fails closed on gaps", () => {
+      // Two established connections share client port 0xD431. Row 888 (listed first) is an
+      // unrelated connection to another server, owned by plain pid 50; row 777 is the caller's
+      // connection to this server (127.0.0.1:0x1092), owned by pid 42 under a Deck runtime (7).
       const proc = path.join(h.scratch, "proc");
       fs.mkdirSync(path.join(proc, "net"), { recursive: true });
-      fs.writeFileSync(path.join(proc, "net", "tcp"),
-        "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n" +
-        "   0: 0100007F:D431 0100007F:1092 01 00000000:00000000 00:00000000 00000000  1000        0 777 1\n");
-      for (const [pid, ppid, env] of [["42", "7", "PATH=/usr/bin\0"], ["7", "1", "HOME=/home/x\0"], ["1", "0", ""]] as const) {
+      const header = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n";
+      const row = (local: string, remote: string, inode: string) =>
+        `   0: ${local} ${remote} 01 00000000:00000000 00:00000000 00000000  1000        0 ${inode} 1\n`;
+      fs.writeFileSync(path.join(proc, "net", "tcp"), header +
+        row("0100007F:D431", "0200007F:01BB", "888") + row("0100007F:D431", "0100007F:1092", "777"));
+      const procs: [string, string, string][] = [
+        ["50", "1", "PATH=/usr/bin\0"], ["42", "7", "PATH=/usr/bin\0"],
+        ["7", "1", "HOME=/home/x\0DECK_PTY_SESSION_ID=abc\0"], ["1", "0", ""],
+      ];
+      for (const [pid, ppid, env] of procs) {
         fs.mkdirSync(path.join(proc, pid, "fd"), { recursive: true });
         fs.writeFileSync(path.join(proc, pid, "environ"), env);
         fs.writeFileSync(path.join(proc, pid, "stat"), `${pid} (proc ${pid}) S ${ppid} 0 0`);
       }
+      fs.symlinkSync("socket:[888]", path.join(proc, "50", "fd", "3"));
       fs.symlinkSync("socket:[777]", path.join(proc, "42", "fd", "5"));
       const probe = createProcRuntimeProbe({ procRoot: proc });
       const req = browserRequest();
-      expect(probe.classify(req, { socketAddress: "127.0.0.1", socketPort: 0xd431 } as never)).toBe("not_runtime");
-      expect(probe.classify(req, { socketAddress: "127.0.0.1" } as never)).toBe("unknown");
-      expect(probe.classify(req, { socketAddress: "127.0.0.1", socketPort: 1234 } as never)).toBe("unknown");
-      fs.writeFileSync(path.join(proc, "7", "environ"), "HOME=/home/x\0DECK_PTY_SESSION_ID=abc\0");
-      expect(probe.classify(req, { socketAddress: "127.0.0.1", socketPort: 0xd431 } as never)).toBe("deck_runtime");
+      const tuple = { socketAddress: "127.0.0.1", socketPort: 0xd431, socketLocalAddress: "127.0.0.1", socketLocalPort: 0x1092 };
+      const classify = (ctx: Record<string, unknown>) => probe.classify(req, ctx as never);
+
+      expect(classify(tuple)).toBe("deck_runtime");
+      expect(classify({ ...tuple, socketAddress: "::ffff:127.0.0.1" })).toBe("deck_runtime");
+      fs.writeFileSync(path.join(proc, "7", "environ"), "HOME=/home/x\0");
+      expect(classify(tuple)).toBe("not_runtime");
+
+      // Incomplete tuples and non-matching endpoints are unknown.
+      expect(classify({ socketAddress: "127.0.0.1", socketPort: 0xd431 })).toBe("unknown");
+      expect(classify({ ...tuple, socketLocalPort: 0x1093 })).toBe("unknown");
+      expect(classify({ ...tuple, socketAddress: "127.0.0.3" })).toBe("unknown");
+
+      // An unreadable ancestor stat, an unparseable one, and an ancestry that never reaches init.
+      fs.rmSync(path.join(proc, "7", "stat"));
+      expect(classify(tuple)).toBe("unknown");
+      fs.writeFileSync(path.join(proc, "7", "stat"), "garbage");
+      expect(classify(tuple)).toBe("unknown");
+      fs.writeFileSync(path.join(proc, "7", "stat"), "7 (proc 7) S 42 0 0");
+      expect(classify(tuple)).toBe("unknown");
+      fs.writeFileSync(path.join(proc, "7", "stat"), "7 (proc 7) S 1 0 0");
+      expect(classify(tuple)).toBe("not_runtime");
+
+      // A socket held by two processes is classified by both; a second unique-tuple row is ambiguous.
+      fs.mkdirSync(path.join(proc, "60", "fd"), { recursive: true });
+      fs.writeFileSync(path.join(proc, "60", "environ"), "DECK_PTY_SESSION_ID=xyz\0");
+      fs.writeFileSync(path.join(proc, "60", "stat"), "60 (proc 60) S 1 0 0");
+      fs.symlinkSync("socket:[777]", path.join(proc, "60", "fd", "9"));
+      expect(classify(tuple)).toBe("deck_runtime");
+      fs.rmSync(path.join(proc, "60"), { recursive: true });
+      fs.writeFileSync(path.join(proc, "net", "tcp6"), header +
+        row("0000000000000000FFFF00000100007F:D431", "0000000000000000FFFF00000100007F:1092", "999"));
+      expect(classify(tuple)).toBe("unknown");
     });
 
     it("a revocation during dispatch settles the attempt, retains nothing and bars later dispatch", async () => {

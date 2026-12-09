@@ -256,70 +256,134 @@ function readProc(file: string): string | undefined {
   }
 }
 
+function validPort(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value > 0 && value <= 65535;
+}
+
+/** Normalise an IP address to a comparable form: dotted IPv4, or eight expanded IPv6 groups. */
+function normaliseAddress(raw: string): string | undefined {
+  let addr = raw.trim().toLowerCase();
+  if (addr.startsWith("::ffff:") && addr.includes(".")) addr = addr.slice("::ffff:".length);
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(addr)) return addr;
+  if (!/^[0-9a-f:]+$/.test(addr)) return undefined;
+  const halves = addr.split("::");
+  if (halves.length > 2) return undefined;
+  const head = halves[0] ? halves[0].split(":") : [];
+  const tail = halves.length === 2 && halves[1] ? halves[1].split(":") : [];
+  const fill = halves.length === 2 ? 8 - head.length - tail.length : 0;
+  const groups = [...head, ...Array<string>(Math.max(fill, 0)).fill("0"), ...tail];
+  if (groups.length !== 8 || groups.some((g) => !/^[0-9a-f]{1,4}$/.test(g))) return undefined;
+  const expanded = groups.map((g) => g.padStart(4, "0"));
+  // An IPv4-mapped IPv6 address compares as its IPv4 form.
+  if (expanded.slice(0, 5).every((g) => g === "0000") && expanded[5] === "ffff") {
+    const n = parseInt(expanded[6]! + expanded[7]!, 16);
+    return [n >>> 24, (n >>> 16) & 255, (n >>> 8) & 255, n & 255].join(".");
+  }
+  return expanded.join(":");
+}
+
+/** Decode a /proc/net/tcp{,6} `ADDR:PORT` column (host byte order words) to address and port. */
+function decodeProcEndpoint(col: string | undefined): { address: string; port: number } | undefined {
+  const [hex, portHex] = (col ?? "").split(":");
+  if (!hex || !portHex || !/^[0-9A-Fa-f]+$/.test(hex) || !/^[0-9A-Fa-f]{4}$/.test(portHex)) return undefined;
+  const port = parseInt(portHex, 16);
+  const bytes: number[] = [];
+  if (hex.length !== 8 && hex.length !== 32) return undefined;
+  for (let w = 0; w < hex.length; w += 8) {
+    const word = hex.slice(w, w + 8);
+    for (let i = 6; i >= 0; i -= 2) bytes.push(parseInt(word.slice(i, i + 2), 16));
+  }
+  const text = bytes.length === 4
+    ? bytes.join(".")
+    : Array.from({ length: 8 }, (_, i) => ((bytes[2 * i]! << 8) | bytes[2 * i + 1]!).toString(16)).join(":");
+  const address = normaliseAddress(text);
+  return address ? { address, port } : undefined;
+}
+
 /**
- * Local Linux probe: map the loopback peer port to its socket inode via /proc/net/tcp{,6}, find
- * the owning process, and walk its ancestry for a Deck runtime environment marker. Any gap
- * (no peer port, no /proc, socket not visible) is `unknown`, which the boundary refuses.
+ * Local Linux probe: find the caller's own socket in /proc/net/tcp{,6} by the complete accepted
+ * tuple (the caller's address and port as the row's local endpoint, the server's address and
+ * port as its remote endpoint), find every process holding that socket, and walk each one's
+ * ancestry for a Deck runtime environment marker. Any gap (missing tuple, no /proc, no unique
+ * socket, no owner, an unreadable or unparseable ancestor, or an ancestry walk that does not
+ * reach init) is `unknown`, which the boundary refuses.
  */
 export function createProcRuntimeProbe(options?: { procRoot?: string; markers?: readonly string[] }): RuntimeCallerProbe {
   const procRoot = options?.procRoot ?? "/proc";
   const markers = options?.markers ?? DECK_RUNTIME_ENV_MARKERS;
+
+  const classifyPid = (start: string): RuntimeCallerVerdict => {
+    let pid = start;
+    for (let depth = 0; depth < 64; depth++) {
+      const environ = readProc(path.join(procRoot, pid, "environ"));
+      if (environ === undefined) return "unknown";
+      if (environ.split("\0").some((entry) => markers.some((m) => entry.startsWith(`${m}=`)))) return "deck_runtime";
+      const stat = readProc(path.join(procRoot, pid, "stat"));
+      const close = stat?.lastIndexOf(")") ?? -1;
+      const parent = stat && close >= 0 ? stat.slice(close + 2).split(" ")[1] : undefined;
+      if (!parent || !/^\d+$/.test(parent)) return "unknown";
+      if (parent === "0") return "not_runtime";
+      pid = parent;
+    }
+    return "unknown";
+  };
+
   return {
     classify(_request, context) {
-      const port = (context as Record<string, unknown> | undefined)?.["socketPort"];
-      if (typeof port !== "number" || !Number.isInteger(port) || port <= 0 || port > 65535) return "unknown";
-      const portHex = port.toString(16).toUpperCase().padStart(4, "0");
-      let inode: string | undefined;
+      const ctx = context as Record<string, unknown> | undefined;
+      const peerPort = ctx?.["socketPort"];
+      const localPort = ctx?.["socketLocalPort"];
+      const peerAddress = typeof ctx?.["socketAddress"] === "string" ? normaliseAddress(ctx["socketAddress"]) : undefined;
+      const localAddress = typeof ctx?.["socketLocalAddress"] === "string" ? normaliseAddress(ctx["socketLocalAddress"]) : undefined;
+      if (!validPort(peerPort) || !validPort(localPort) || !peerAddress || !localAddress) return "unknown";
+
+      const inodes = new Set<string>();
       for (const table of ["net/tcp", "net/tcp6"]) {
         const text = readProc(path.join(procRoot, table));
         if (!text) continue;
         for (const line of text.split("\n").slice(1)) {
           const cols = line.trim().split(/\s+/);
-          if (cols.length < 10) continue;
-          if (cols[1]?.split(":")[1] === portHex && cols[3] === "01" && cols[9] !== "0") {
-            inode = cols[9];
-            break;
+          if (cols.length < 10 || cols[3] !== "01" || !cols[9] || cols[9] === "0") continue;
+          const own = decodeProcEndpoint(cols[1]);
+          const other = decodeProcEndpoint(cols[2]);
+          if (own?.port === peerPort && own.address === peerAddress && other?.port === localPort && other.address === localAddress) {
+            inodes.add(cols[9]);
           }
         }
-        if (inode) break;
       }
-      if (!inode) return "unknown";
-      const target = `socket:[${inode}]`;
-      let owner: string | undefined;
-      let pids: string[] = [];
+      if (inodes.size !== 1) return "unknown";
+      const target = `socket:[${[...inodes][0]}]`;
+
+      let pids: string[];
       try {
         pids = fs.readdirSync(procRoot).filter((name) => /^\d+$/.test(name));
       } catch {
         return "unknown";
       }
-      for (const pid of pids) {
-        let fds: string[] = [];
+      const owners = pids.filter((pid) => {
+        let fds: string[];
         try {
           fds = fs.readdirSync(path.join(procRoot, pid, "fd"));
         } catch {
-          continue;
+          return false;
         }
-        if (fds.some((fd) => {
+        return fds.some((fd) => {
           try {
             return fs.readlinkSync(path.join(procRoot, pid, "fd", fd)) === target;
           } catch {
             return false;
           }
-        })) {
-          owner = pid;
-          break;
-        }
+        });
+      });
+      if (owners.length === 0) return "unknown";
+      // A socket shared across processes (for example after fork) is classified by every holder.
+      let verdict: RuntimeCallerVerdict = "not_runtime";
+      for (const owner of owners) {
+        const v = classifyPid(owner);
+        if (v === "deck_runtime") return v;
+        if (v === "unknown") verdict = "unknown";
       }
-      if (!owner) return "unknown";
-      let pid: string | undefined = owner;
-      for (let depth = 0; pid && pid !== "0" && depth < 64; depth++) {
-        const environ = readProc(path.join(procRoot, pid, "environ"));
-        if (environ === undefined) return "unknown";
-        if (environ.split("\0").some((entry) => markers.some((m) => entry.startsWith(`${m}=`)))) return "deck_runtime";
-        const stat = readProc(path.join(procRoot, pid, "stat"));
-        pid = stat?.slice(stat.lastIndexOf(")") + 2).split(" ")[1];
-      }
-      return "not_runtime";
+      return verdict;
     },
   };
 }
