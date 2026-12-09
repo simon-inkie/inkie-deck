@@ -495,6 +495,9 @@ export function resolveEligibleGrantDefinition(
     }
     throw err;
   }
+  // The run records `flow.flow` as its reference (the store requires it), so a grant start and its
+  // Resume retry can re-resolve the same file only when the catalogue name equals the flow name.
+  if (loaded.flow.flow !== flowRef) throw new FlowGrantIneligibleError("not_in_catalogue");
   if (loaded.hash !== expectedHash) throw new FlowGrantIneligibleError("changed_hash");
   if (loaded.flow.steps.some((step) => step.type === "flow")) throw new FlowGrantIneligibleError("dynamic_children");
   if (!GRANT_OUTPUT_KINDS.local_commit_ready_for_review.includes(loaded.flow.output?.kind)) {
