@@ -29,6 +29,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import Database from "better-sqlite3";
+import { z } from "zod";
 import type { CheckStep, FlowDefinition, FlowEvent, FlowStep } from "./types.js";
 import { FlowEventSchema, FlowIdRegex, FlowRunMetadataSchema, FlowSha256Regex } from "./types.js";
 import {
@@ -53,7 +54,7 @@ import { resolvePinnedBudget, resolvePinnedCheckTarget, type ResolvedCheckTarget
 // Track open SQLite connections per canonical flows.db path so we never open/close a raw fd
 // on an inode while a same-process SQLite connection holds POSIX fcntl locks on it (Critical 1).
 const openDbCounts = new Map<string, number>();
-import { validateFlowYaml } from "./validator.js";
+import { JUDGE_ROLE, validateFlowYaml } from "./validator.js";
 
 export interface FlowRunRow {
   run_id: string;
@@ -111,6 +112,42 @@ export interface AppendResult {
   seq: number;
   hash: string;
   privateRef?: string;
+}
+
+/** Server-owned, project-local judge model settings (slice 6 J3). Never exported with a run. */
+export interface FlowJudgeSettings {
+  defaultProfileId: string;
+  profiles: Record<string, { reserveTokens: number }>;
+}
+
+const FlowJudgeSettingsSchema = z
+  .object({
+    defaultProfileId: z.string().regex(FlowIdRegex),
+    profiles: z
+      .record(z.string().regex(FlowIdRegex), z.object({ reserveTokens: z.number().int().positive().max(1_000_000) }).strict())
+      .refine((profiles) => Object.keys(profiles).length <= 16, "At most 16 judge profiles"),
+  })
+  .strict()
+  .refine((settings) => Object.hasOwn(settings.profiles, settings.defaultProfileId), "Default profile must be configured");
+
+/** A judge node's profile and reservation, pinned for the whole run on first start (J3). */
+export interface FlowJudgeProfilePin {
+  profileId: string;
+  reserveTokens: number;
+}
+
+/**
+ * A local judge intent (slice 6 J6): committed once per attempt before dispatch, outside the
+ * ledger's deterministic batches. A surviving intent without a judgement is never dispatched again.
+ */
+export interface FlowJudgeIntentRow {
+  run_id: string;
+  step_id: string;
+  attempt_id: string;
+  profile_id: string | null;
+  rule_floor: "continue" | "notify" | "decide" | "stop";
+  reservation_tokens: number;
+  created_at: number;
 }
 
 export class StepDeadlineExceededError extends Error {
@@ -1101,6 +1138,19 @@ const TRANSITION_TABLE: { [K in FlowEvent["type"]]: TransitionRule<K> } = {
     if (ctx.judgedAttempts.has(attKey)) {
       throw new IllegalFlowTransitionError(ctx.runId, `Attempt '${attKey}' already has a judgement`);
     }
+    // Slice 6 J6: only a judge node's judgement may charge model tokens, within the remaining budget.
+    if (ev.data.engineTokens > 0) {
+      const step = ctx.stepById.get(ev.stepId);
+      if (step?.type !== "agent" || step.role !== JUDGE_ROLE) {
+        throw new IllegalFlowTransitionError(ctx.runId, `judgement engineTokens are only legal on a judge node (got '${ev.stepId}')`);
+      }
+      if (ctx.budgetTokensRemaining !== null && ev.data.engineTokens > ctx.budgetTokensRemaining) {
+        throw new IllegalFlowTransitionError(
+          ctx.runId,
+          `judgement engineTokens (${ev.data.engineTokens}) exceeds remaining token budget (${ctx.budgetTokensRemaining})`
+        );
+      }
+    }
     if (ev.data.final === "continue") {
       if (ctx.unknownAttempts.has(attKey)) {
         throw new IllegalFlowTransitionError(
@@ -1693,6 +1743,32 @@ class FlowsStoreImpl {
 
       CREATE TABLE IF NOT EXISTS imported_flow_runs (
         run_id TEXT PRIMARY KEY REFERENCES flow_runs(run_id) ON DELETE CASCADE
+      );
+
+      CREATE TABLE IF NOT EXISTS flow_settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS judge_profile_pins (
+        run_id TEXT NOT NULL REFERENCES flow_runs(run_id),
+        step_id TEXT NOT NULL,
+        profile_id TEXT,
+        reserve_tokens INTEGER NOT NULL DEFAULT 0 CHECK (reserve_tokens >= 0),
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (run_id, step_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS judge_intents (
+        run_id TEXT NOT NULL REFERENCES flow_runs(run_id),
+        step_id TEXT NOT NULL,
+        attempt_id TEXT NOT NULL,
+        profile_id TEXT,
+        rule_floor TEXT NOT NULL CHECK (rule_floor IN ('continue', 'notify', 'decide', 'stop')),
+        reservation_tokens INTEGER NOT NULL CHECK (reservation_tokens >= 0),
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (run_id, step_id, attempt_id)
       );
     `);
   }
@@ -2548,6 +2624,7 @@ class FlowsStoreImpl {
       } else if (ev.type === "judgement") {
         const k = `${ev.stepId}:${ev.attemptId}`;
         ctx.judgedAttempts.add(k);
+        if (ctx.budgetTokensRemaining !== null) ctx.budgetTokensRemaining -= ev.data.engineTokens;
         if (ev.data.final === "stop") {
           ctx.hasStopJudgement = true;
           ctx.hasPendingUnknown = false;
@@ -2868,6 +2945,120 @@ class FlowsStoreImpl {
       .prepare(`SELECT content FROM private_details WHERE run_id = ? AND ref = ?`)
       .get(runId, ref) as { content: string } | undefined;
     return row ? row.content : null;
+  }
+
+  #hasTable(name: string): boolean {
+    return Boolean(
+      this.#db.prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`).get(name),
+    );
+  }
+
+  /** Read the project's judge settings (slice 6 J3), or null when none are configured. */
+  public getJudgeSettings(): FlowJudgeSettings | null {
+    this.#assertNotInTx();
+    if (!this.#hasTable("flow_settings")) return null;
+    const row = this.#db.prepare(`SELECT value FROM flow_settings WHERE key = 'judge'`).get() as
+      | { value: string }
+      | undefined;
+    if (!row) return null;
+    const parsed = FlowJudgeSettingsSchema.safeParse(JSON.parse(row.value));
+    return parsed.success ? parsed.data : null;
+  }
+
+  /** Replace the project's judge settings. Runs that already pinned a profile keep it. */
+  public saveJudgeSettings(settings: FlowJudgeSettings): void {
+    this.#assertWritableAndOwned();
+    const parsed = FlowJudgeSettingsSchema.parse(settings);
+    this.#runInTx(() => {
+      assertActiveOwnerLock(this.#ownerLock, this.projectId, this.projectDir);
+      this.#db
+        .prepare(
+          `INSERT INTO flow_settings (key, value, updated_at) VALUES ('judge', ?, ?)
+           ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+        )
+        .run(JSON.stringify(parsed), Date.now());
+    });
+  }
+
+  /**
+   * Pin each judge node's resolved profile for the run, keeping any existing pin so a resume
+   * after a settings change uses the original profile. A null pin records an unresolved profile.
+   */
+  public pinJudgeProfiles(
+    runId: string,
+    resolved: Record<string, FlowJudgeProfilePin | null>,
+  ): Record<string, FlowJudgeProfilePin | null> {
+    this.#assertWritableAndOwned(runId);
+    assertValidRunId(runId);
+    return this.#runInTx(() => {
+      assertActiveOwnerLock(this.#ownerLock, this.projectId, this.projectDir);
+      const insert = this.#db.prepare(
+        `INSERT OR IGNORE INTO judge_profile_pins (run_id, step_id, profile_id, reserve_tokens, created_at)
+         VALUES (?, ?, ?, ?, ?)`
+      );
+      for (const [stepId, pin] of Object.entries(resolved)) {
+        insert.run(runId, stepId, pin?.profileId ?? null, pin?.reserveTokens ?? 0, Date.now());
+      }
+      const rows = this.#db
+        .prepare(`SELECT step_id, profile_id, reserve_tokens FROM judge_profile_pins WHERE run_id = ?`)
+        .all(runId) as Array<{ step_id: string; profile_id: string | null; reserve_tokens: number }>;
+      return Object.fromEntries(rows.map((row) => [
+        row.step_id,
+        row.profile_id === null ? null : { profileId: row.profile_id, reserveTokens: row.reserve_tokens },
+      ]));
+    });
+  }
+
+  /**
+   * Commit the local judge intent for one attempt in its own short transaction, or return the
+   * intent already committed for it. The first committed floor and reservation always win.
+   */
+  public commitJudgeIntent(params: {
+    runId: string;
+    stepId: string;
+    attemptId: string;
+    profileId: string | null;
+    ruleFloor: FlowJudgeIntentRow["rule_floor"];
+    reservationTokens: number;
+  }): FlowJudgeIntentRow {
+    this.#assertWritableAndOwned(params.runId);
+    assertValidRunId(params.runId);
+    if (!Number.isInteger(params.reservationTokens) || params.reservationTokens < 0) {
+      throw new Error("Judge reservation must be a non-negative integer");
+    }
+    return this.#runInTx(() => {
+      assertActiveOwnerLock(this.#ownerLock, this.projectId, this.projectDir);
+      this.#db
+        .prepare(
+          `INSERT OR IGNORE INTO judge_intents
+             (run_id, step_id, attempt_id, profile_id, rule_floor, reservation_tokens, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(params.runId, params.stepId, params.attemptId, params.profileId, params.ruleFloor, params.reservationTokens, Date.now());
+      return this.#db
+        .prepare(`SELECT * FROM judge_intents WHERE run_id = ? AND step_id = ? AND attempt_id = ?`)
+        .get(params.runId, params.stepId, params.attemptId) as FlowJudgeIntentRow;
+    });
+  }
+
+  public getJudgeIntents(runId: string): FlowJudgeIntentRow[] {
+    this.#assertNotInTx(runId);
+    assertValidRunId(runId);
+    if (!this.#hasTable("judge_intents")) return [];
+    return this.#db
+      .prepare(`SELECT * FROM judge_intents WHERE run_id = ? ORDER BY created_at ASC`)
+      .all(runId) as FlowJudgeIntentRow[];
+  }
+
+  /** Read a recorded artefact's bytes after re-verifying its SHA-256 on disk. */
+  public readVerifiedArtefact(runId: string, sha256: string): Buffer | null {
+    this.#assertNotInTx(runId);
+    assertValidRunId(runId);
+    if (!FlowSha256Regex.test(sha256)) return null;
+    const verified = this.#readArtefactViaProjectDirFd(runId, sha256);
+    if (!verified?.bytes) return null;
+    const actual = crypto.createHash("sha256").update(verified.bytes).digest("hex");
+    return actual === sha256 ? verified.bytes : null;
   }
 
   public exportProjectionLines(runId: string): string[] {
@@ -3289,6 +3480,8 @@ class FlowsStoreImpl {
     this.#runInTx(() => {
       assertActiveOwnerLock(this.#ownerLock, this.projectId, this.projectDir);
       this.#db.prepare(`DELETE FROM private_details WHERE run_id = ?`).run(runId);
+      this.#db.prepare(`DELETE FROM judge_intents WHERE run_id = ?`).run(runId);
+      this.#db.prepare(`DELETE FROM judge_profile_pins WHERE run_id = ?`).run(runId);
       this.#db.prepare(`DELETE FROM flow_artifacts WHERE run_id = ?`).run(runId);
       this.#db.prepare(`DELETE FROM flow_events WHERE run_id = ?`).run(runId);
       this.#db.prepare(`DELETE FROM flow_runs WHERE run_id = ?`).run(runId);

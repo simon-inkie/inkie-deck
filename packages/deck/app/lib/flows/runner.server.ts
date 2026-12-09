@@ -47,6 +47,15 @@ import {
   supersedeDecisionCardInInbox,
   type InboxBridgeTarget,
 } from "./inbox-bridge.server.js";
+import {
+  assertJudgeIndependence,
+  createGitFileLineResolver,
+  executeJudgeAttempt,
+  isJudgeStep,
+  recoverJudgeIntent,
+  resolveJudgeProfilePins,
+  type JudgeSettlement,
+} from "./judge.server.js";
 import { loadRunState, verifyArtifactFileOnDisk } from "./load-run.server.js";
 import { acquireOwnerLock } from "./owner.server.js";
 import { resolvePinnedBudget, resolvePinnedCheckTarget } from "./replay.js";
@@ -55,6 +64,7 @@ import {
   defaultArtifactFilename,
   openFlowsStore,
   StepDeadlineExceededError,
+  type FlowJudgeSettings,
   type FlowsStore,
 } from "./store.server.js";
 export { buildCollisionFreeArtifactId } from "./store.server.js";
@@ -76,7 +86,7 @@ import {
   type FlowStep,
   type FlowStepStartedEvent,
 } from "./types.js";
-import { parseFlowYamlOrThrow } from "./validator.js";
+import { JUDGE_ROLE, parseFlowYamlOrThrow } from "./validator.js";
 import {
   captureWorktreeOutcome,
   createDetachedCommitWorktree,
@@ -100,7 +110,9 @@ export type CrashPoint =
   | "K_AFTER_HANDOFF_SENT"
   | "K_AFTER_INBOX_CARD_WRITTEN"
   | "K_AFTER_HANDOFF_RETURNED"
-  | "K_AFTER_REWIND";
+  | "K_AFTER_REWIND"
+  | "K_AFTER_JUDGE_DISPATCH"
+  | "K_AFTER_JUDGE_RESULT";
 
 export interface RunFlowOptions {
   dataRoot?: string;
@@ -391,6 +403,26 @@ export function approveRun(params: {
       flowHash: params.flowHash,
       actorId: params.actorId,
     };
+  } finally {
+    store?.close();
+    lock.release();
+  }
+}
+
+/**
+ * Save the project's server-owned judge model settings (slice 6 J3) under the owner lock.
+ * Runs that already pinned a judge profile keep it.
+ */
+export function saveJudgeSettings(params: {
+  projectId: string;
+  settings: FlowJudgeSettings;
+  dataRoot?: string;
+}): void {
+  const lock = acquireOwnerLock(params.projectId, params.dataRoot);
+  let store: FlowsStore | undefined;
+  try {
+    store = openFlowsStore(params.projectId, { dataRoot: params.dataRoot, ownerLock: lock });
+    store.saveJudgeSettings(params.settings);
   } finally {
     store?.close();
     lock.release();
@@ -1267,6 +1299,122 @@ export async function runFlow(
     }
 
     const roleAdapters = resolveRoleAdapters(flow, options.adapters ?? {}, options.adapter, options.adaptersByRuntime);
+    assertJudgeIndependence(flow, roleAdapters);
+    // Slice 6 J3: pin each judge node's profile at entry so a later settings change cannot move it.
+    const judgePins = flow.steps.some(isJudgeStep)
+      ? store.pinJudgeProfiles(runId, resolveJudgeProfilePins(flow, store.getJudgeSettings()))
+      : {};
+
+    const haltResult = (): RunFlowResult => {
+      runStore.checkpointPassive();
+      return {
+        runId,
+        finalStatus: state.status,
+        terminalOutcome: state.terminalOutcome,
+        terminalReason: state.terminalReason,
+        dispatchedSteps,
+        eventCount: events.length,
+      };
+    };
+
+    /**
+     * Slice 6 J4 to J6: commit a judge settlement. The step_result is solo; the judgement carries
+     * the charged engineTokens and the private judgement.yaml, so it may only head its batch.
+     * Returns a result when the run halts or waits, otherwise null to keep running.
+     */
+    const commitJudgeSettlement = async (params: {
+      step: FlowStep;
+      attemptId: string;
+      occurrence: number;
+      settlement: JudgeSettlement;
+    }): Promise<RunFlowResult | null> => {
+      const { step, attemptId, occurrence, settlement } = params;
+      const { decision } = settlement;
+      const hasOutcome = events.some((e) =>
+        (e.type === "step_result" || e.type === "step_failed" || e.type === "step_outcome_unknown") &&
+        e.stepId === step.id && e.attemptId === attemptId);
+      if (!hasOutcome) {
+        const head = findHead(runStore, runId);
+        runStore.appendEvent({
+          v: 1, runId, seq: head.seq + 1, eventId: nextEventId("ev_res", head.seq + 1), prev: head.hash, at: nowIso(),
+          actor: "runner", type: "step_result", stepId: step.id, attemptId,
+          data: { outputs: { status: "ok" }, tokensUsed: 0, wallTimeMs: 1 },
+        });
+        fireCrash("K_AFTER_JUDGE_RESULT");
+      }
+      const tsIso = nowIso();
+      const judgementItem = (seq: number, prev: string) => ({
+        event: {
+          v: 1 as const, runId, seq, eventId: nextEventId("ev_judge", seq), prev, at: tsIso,
+          actor: "system" as const, type: "judgement" as const, stepId: step.id, attemptId,
+          data: {
+            final: decision.final,
+            ruleHits: decision.ruleHits,
+            reasonCodes: decision.reasonCodes,
+            engineTokens: settlement.engineTokens,
+          },
+        },
+        privateDetail: settlement.privateDetail,
+      });
+      if (decision.final === "stop") {
+        runStore.appendChainedBatch(runId, [
+          judgementItem,
+          (seq, prev) => ({
+            event: {
+              v: 1, runId, seq, eventId: nextEventId("ev_fin", seq), prev, at: tsIso,
+              actor: "system", type: "run_finished",
+              data: { outcome: "stopped", reasonCode: "unrecoverable_failure" },
+            },
+          }),
+        ]);
+        reloadRun();
+        return haltResult();
+      }
+      if (decision.final === "decide") {
+        const handoffId = buildDeterministicHandoffId(runId, step.id, occurrence);
+        const spec = getHandoffSpecForStep(flow, step, "passed", decision.reasonCodes[0] ?? "decision_required", nowDate());
+        const batch = runStore.appendChainedBatch(runId, [
+          judgementItem,
+          (seq, prev) => ({
+            event: {
+              v: 1, runId, seq, eventId: nextEventId("ev_hnd", seq), prev, at: tsIso,
+              actor: "runner", type: "handoff_sent", stepId: step.id, attemptId,
+              data: {
+                handoffId, kind: spec.kind, target: spec.target, reasonCode: spec.reasonCode, optionKeys: spec.optionKeys,
+                ...(spec.expiresAt ? { expiresAt: spec.expiresAt } : {}),
+              },
+            },
+          }),
+        ]);
+        fireCrash("K_AFTER_HANDOFF_SENT");
+        reloadRun();
+        if (settleNewPreanswer(step.id) && state.status === "running") return null;
+        if (options.inbox) {
+          const tail = batch[batch.length - 1]!;
+          const emitRes = await emitDecisionCardToInbox({
+            target: options.inbox, handoffId, runId, headSeq: tail.seq, headHash: tail.hash, stepId: step.id,
+            reasonCode: spec.reasonCode, title: step.title, options: spec.options, nowIso: nowIso(),
+          });
+          if (emitRes.emitted) fireCrash("K_AFTER_INBOX_CARD_WRITTEN");
+        }
+        reloadRun();
+        return haltResult();
+      }
+      const head = findHead(runStore, runId);
+      const judged = judgementItem(head.seq + 1, head.hash);
+      const judgeEv = runStore.appendEvent(judged.event, { privateDetail: judged.privateDetail });
+      fireCrash("K9_AFTER_JUDGEMENT");
+      if (decision.final === "notify" && options.inbox) {
+        const notifyReason = decision.reasonCodes[0] ?? "ok";
+        await emitNotifyCardToInbox({
+          target: options.inbox,
+          actionId: buildDeterministicNotifyCardId(runId, step.id, occurrence, notifyReason),
+          runId, headSeq: judgeEv.seq, headHash: judgeEv.hash, stepId: step.id, reasonCode: notifyReason, nowIso: nowIso(),
+        });
+      }
+      reloadRun();
+      return null;
+    };
 
     // 2b. Handle waiting_decision (Slice 1a unknown/artefact_missing vs Slice 2 handoff/inbox bridge)
     if (state.status === "waiting_decision") {
@@ -1640,6 +1788,22 @@ export async function runFlow(
         }
         break;
       }
+    }
+
+    // 3c. Slice 6 J6: settle any judge intent that survived without a judgement. The model is
+    // never invoked again for it; a crash before the intent row falls through to the K1 stop below.
+    for (const intent of store.getJudgeIntents(runId)) {
+      const judged = events.some((e) =>
+        e.type === "judgement" && e.stepId === intent.step_id && e.attemptId === intent.attempt_id);
+      const stepDef = flow.steps.find((s) => s.id === intent.step_id);
+      if (judged || !stepDef) continue;
+      const halted = await commitJudgeSettlement({
+        step: stepDef,
+        attemptId: intent.attempt_id,
+        occurrence: getOccurrenceForAttempt(events, intent.step_id, intent.attempt_id),
+        settlement: recoverJudgeIntent(intent),
+      });
+      if (halted) return halted;
     }
 
     // 4. Crash Recovery Scan
@@ -2125,7 +2289,9 @@ export async function runFlow(
       }
 
       // Pre-dispatch step & token budget reservation
-      const tokenReserve = step.type === "agent" ? DEFAULT_STUB_TOKEN_COST : 0;
+      const tokenReserve = isJudgeStep(step)
+        ? (judgePins[step.id]?.reserveTokens ?? 0)
+        : step.type === "agent" ? DEFAULT_STUB_TOKEN_COST : 0;
       if (state.budgetRemaining.steps <= 0 || state.budgetRemaining.tokens < tokenReserve) {
         const head = findHead(store, runId);
         store.appendEvent({
@@ -2195,6 +2361,59 @@ export async function runFlow(
         }
         return { status: "ok" };
       };
+
+      // Slice 6 J1: a judge node consumes its own step after the steps it reads have recorded
+      // their outcome, and receives only its declared reads (J2).
+      if (isJudgeStep(step)) {
+        const pin = judgePins[step.id] ?? null;
+        const ruleDecision = evaluateStepJudgement({
+          flow,
+          step,
+          occurrence: intent.occurrence,
+          rewindsUsed: state.rewindsUsed,
+          outcome: "passed",
+          budgetUsed: {
+            tokens: state.budgetUsed.tokens + (pin?.reserveTokens ?? 0),
+            steps: state.budgetUsed.steps + 1,
+          },
+        });
+        const runtime = Object.hasOwn(flow.roles ?? {}, JUDGE_ROLE) ? flow.roles?.[JUDGE_ROLE]?.runtime : undefined;
+        const settlement = await executeJudgeAttempt({
+          store,
+          runId,
+          step,
+          attemptId: intent.attemptId,
+          events,
+          ruleDecision,
+          pin,
+          adapter: roleAdapters.get(JUDGE_ROLE),
+          dispatch: (adapter, request) =>
+            runWithTimeout(step.id, stepTimeoutMs, async (signal) => {
+              await options.onStepDispatch?.({
+                stepId: step.id, attemptId: intent.attemptId, occurrence: intent.occurrence, signal,
+              });
+              return adapter.dispatch({
+                runId,
+                step,
+                attemptId: intent.attemptId,
+                occurrence: intent.occurrence,
+                roleName: JUDGE_ROLE,
+                runtime,
+                previousOutputs: {},
+                signal,
+                timeoutMs: stepTimeoutMs,
+                judge: request,
+              });
+            }),
+          ...(options.workspaceRepoRoot ? { resolveFileLine: createGitFileLineResolver(options.workspaceRepoRoot) } : {}),
+          onDispatched: () => fireCrash("K_AFTER_JUDGE_DISPATCH"),
+        });
+        const halted = await commitJudgeSettlement({
+          step, attemptId: intent.attemptId, occurrence: intent.occurrence, settlement,
+        });
+        if (halted) return halted;
+        continue;
+      }
 
       // Handle decision & handoff steps via handoff_sent + optional inbox card or bound role adapter
       if (step.type === "decision" || step.type === "handoff") {
