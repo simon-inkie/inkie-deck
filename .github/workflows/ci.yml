@@ -106,9 +106,8 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-  # Kept as its own job so the red is unmistakably this gate. It FAILS on
-  # purpose until the LICENSE placeholder is replaced with the company's
-  # exact registered name; see scripts/licence-gate.mjs for the reasoning.
+  # Kept as its own job so a red is unmistakably this gate. It fails if LICENSE
+  # lacks a real copyright holder; see scripts/licence-gate.mjs.
   licence:
     runs-on: ubuntu-latest
     steps:
