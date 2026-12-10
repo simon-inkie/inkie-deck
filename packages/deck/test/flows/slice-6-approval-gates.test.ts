@@ -470,6 +470,30 @@ describe("slice 6 standing approval: scope, gates, notices, resume, refusals", {
   // ---------------------------------------------------------------------------
   // G9: approval and step notices, delivered before further dispatch
   // ---------------------------------------------------------------------------
+  it("PR fix 6: an admission delayed across the expiry boundary is refused on the commit-time clock", async () => {
+    const hash = writeCatalogueFlow(h, "grant-simple", simpleGrantFlow());
+    const expiresAt = new Date(Date.now() + 60_000).toISOString();
+    const grant = createGrant(h, { projectId, flowRef: "grant-simple", flowHash: hash, expiresAt });
+    // The caller took its timestamp before the boundary, then waited for the write lock past it.
+    const takenBeforeLock = new Date(Date.parse(expiresAt) - 30_000).toISOString();
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.parse(expiresAt) + 1_000 });
+    const lock = acquireOwnerLock(projectId, h.dataRoot);
+    try {
+      const store = openFlowsStore(projectId, { dataRoot: h.dataRoot, ownerLock: lock });
+      try {
+        expect(() => store.admitGrantRun({ runId: "late", grantId: grant.grantId, flowRef: "grant-simple", flowHash: hash,
+          flowYamlBytes: fs.readFileSync(path.join(h.projectRoot, ".deck", "flows", "grant-simple.yaml"), "utf8"),
+          source: "project", expectedDecisions: [], at: takenBeforeLock })).toThrow(expect.objectContaining({ reason: "expired" }));
+        expect(store.getGrantRun("late")).toBeFalsy();
+      } finally {
+        store.close();
+      }
+    } finally {
+      lock.release();
+      vi.useRealTimers();
+    }
+  });
+
   it("G9: a failed start notice is retried twice before any dispatch, then posted once", async () => {
     const hash = writeCatalogueFlow(h, "grant-simple", simpleGrantFlow());
     const grant = createGrant(h, { projectId, flowRef: "grant-simple", flowHash: hash });

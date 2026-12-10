@@ -2692,10 +2692,12 @@ class FlowsStoreImpl {
       // Slice 6 G2, G4 and G8: live grant checks read the grants table inside the append
       // transaction. Imported (historical) history is validated without any local grant.
       const liveStore = source.store;
-      ctx.verifyLiveGrant = (scope, at) => liveStore.#assertGrantCovers(scope, flowHash, at);
-      ctx.admitGrantDispatch = (at) => {
+      // Expiry is judged on the server clock read inside this transaction, never on the event's
+      // `at`, which a caller may have taken before waiting for the write lock.
+      ctx.verifyLiveGrant = (scope) => liveStore.#assertGrantCovers(scope, flowHash);
+      ctx.admitGrantDispatch = () => {
         const binding = liveStore.#readGrantRun(runId);
-        if (binding) liveStore.#assertGrantCovers(binding.grantId, flowHash, at);
+        if (binding) liveStore.#assertGrantCovers(binding.grantId, flowHash);
       };
       ctx.boundGrantBudget = () => liveStore.#readGrantRun(runId)?.budget ?? null;
     }
@@ -3158,9 +3160,14 @@ class FlowsStoreImpl {
     };
   }
 
-  #assertGrantCovers(grantId: string, flowHash: string, at: string): FlowGrantRow {
+  /**
+   * Refuse unless the grant still covers this flow. Called only inside a write transaction; it
+   * reads the server clock itself, so expiry is judged at commit time on one clock, whatever
+   * timestamp the event being written carries.
+   */
+  #assertGrantCovers(grantId: string, flowHash: string): FlowGrantRow {
     const grant = this.#readGrant(grantId);
-    const refusal = evaluateGrantAdmission(grant, { projectId: this.projectId, flowHash, at });
+    const refusal = evaluateGrantAdmission(grant, { projectId: this.projectId, flowHash, at: new Date().toISOString() });
     if (refusal) throw new FlowGrantRefusedError(refusal);
     return grant!;
   }
@@ -3318,7 +3325,7 @@ class FlowsStoreImpl {
       if (this.#getRunInternal(runId)) {
         throw new FlowGrantConflictError(runId, `Run '${runId}' already exists without a grant binding`);
       }
-      const grant = this.#assertGrantCovers(grantId, flowHash, at);
+      const grant = this.#assertGrantCovers(grantId, flowHash);
       const pinned = resolvePinnedBudget(parsed.flow);
       const budget = {
         tokens: Math.min(pinned.tokens, grant.budget.tokens),
