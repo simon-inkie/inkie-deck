@@ -4,6 +4,8 @@
  * with a temporary inbox and store; fake verifier and probe only.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import fs from "node:fs";
+import path from "node:path";
 import YAML from "yaml";
 import { loadRunState } from "../../app/lib/flows/load-run.server.js";
 import { readFlowCardStream } from "../../app/lib/flows/reader.server.js";
@@ -64,14 +66,14 @@ describe("slice 6 grant gate cards answered from the inbox", { timeout: 60_000 }
     h.cleanup();
   });
 
-  async function post(fields: Record<string, string>): Promise<{ status: number; body: Record<string, unknown> }> {
-    const request = new Request(`http://${HOST}/threads/${h.inbox.agentName}`, {
+  async function post(fields: Record<string, string>, agent = h.inbox.agentName): Promise<{ status: number; body: Record<string, unknown> }> {
+    const request = new Request(`http://${HOST}/threads/${agent}`, {
       method: "POST",
       headers: { host: HOST, origin: `http://${HOST}`, "sec-fetch-site": "same-origin" },
       body: new URLSearchParams(fields),
     });
     const result: unknown = await threadAction({
-      request, params: { agent: h.inbox.agentName }, context: { socketAddress: "127.0.0.1" },
+      request, params: { agent }, context: { socketAddress: "127.0.0.1" },
       url: new URL(request.url), pattern: "/threads/:agent",
     } as never).catch((thrown: unknown) => thrown);
     if (result instanceof Response) return { status: result.status, body: (await result.json()) as Record<string, unknown> };
@@ -184,5 +186,23 @@ describe("slice 6 grant gate cards answered from the inbox", { timeout: 60_000 }
     }
     const blocks = await h.repo.readBlocks(h.inbox.agentName, h.inbox.participantName);
     expect(blocks.filter((b) => b.card?.decisionId === handoffId)).toHaveLength(1);
+  });
+
+  it("R2-1: an Answer from a non-default thread settles the card in that thread", async () => {
+    const hash = writeCatalogueFlow(h, "grant-gated", gatedFlow);
+    const grant = createGrant(h, { projectId, flowRef: "grant-gated", flowHash: hash });
+    await expect(startUnderGrant(h, { runId: "elsewhere", grantId: grant.grantId, flowRef: "grant-gated" }))
+      .resolves.toMatchObject({ finalStatus: "waiting_decision" });
+    const handoffId = loadRunState(projectId, "elsewhere", { dataRoot: h.dataRoot }).state.activeHandoff!.handoffId;
+    // The same gate card, sitting in another agent's thread for this participant.
+    const file = `${h.inbox.participantName}.md`;
+    fs.mkdirSync(path.join(h.inboxRoot, "other", "inbox"), { recursive: true });
+    fs.copyFileSync(path.join(h.inboxRoot, h.inbox.agentName, "inbox", file), path.join(h.inboxRoot, "other", "inbox", file));
+
+    const answered = await post({ intent: "answer", decisionId: handoffId, answerKey: "go" }, "other");
+    expect(answered).toMatchObject({ status: 200, body: { ok: true } });
+    expect(loadRunState(projectId, "elsewhere", { dataRoot: h.dataRoot }).state.status).toBe("finished");
+    const other = await h.repo.readBlocks("other", h.inbox.participantName);
+    expect(other.find((b) => b.card?.decisionId === handoffId)?.card?.answered).toBe("go");
   });
 });

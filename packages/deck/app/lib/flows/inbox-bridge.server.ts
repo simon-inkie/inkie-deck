@@ -188,20 +188,26 @@ function findCardsForHandoff(
 }
 
 /**
- * Slice 6 (PR fix 3): mark the latest card for `handoffId` answered with `choiceKey`, after the
- * answer was accepted elsewhere (the flow stream). Uses the inbox's own answerCard, which is
- * idempotent for an already answered card. A missing card is not an error.
+ * Slice 6 (PR fix 3): mark a gate's card answered with `choiceKey`, after the answer was accepted.
+ * Without `decisionId` it marks the latest card for `handoffId` in `target` (an answer from the flow
+ * stream); with it, that exact card in `target` (the inbox thread the answer came from). Uses the
+ * inbox's own answerCard, which is idempotent for an already answered card. A missing card is not
+ * an error.
  */
 export async function markDecisionCardAnswered(
   target: InboxBridgeTarget,
   handoffId: string,
   choiceKey: string,
+  decisionId?: string,
 ): Promise<void> {
   const repo = getRepo(target);
-  const blocks = await repo.readBlocks(target.agentName, target.participantName);
-  const latest = findCardsForHandoff(blocks, handoffId).at(-1);
-  if (!latest?.block.card) return;
-  await repo.answerCard(target.agentName, target.participantName, latest.block.card.decisionId, choiceKey);
+  let cardId = decisionId;
+  if (cardId === undefined) {
+    const blocks = await repo.readBlocks(target.agentName, target.participantName);
+    cardId = findCardsForHandoff(blocks, handoffId).at(-1)?.block.card?.decisionId;
+    if (cardId === undefined) return;
+  }
+  await repo.answerCard(target.agentName, target.participantName, cardId, choiceKey);
 }
 
 /**

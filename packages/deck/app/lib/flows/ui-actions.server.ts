@@ -736,6 +736,11 @@ export async function decideFlowFromUi(
     /** Slice 6 G3, G5 and G11: required to answer a gate on a grant-backed run. */
     operator?: VerifiedOperator | unknown;
     inbox?: InboxBridgeTarget;
+    /**
+     * The inbox card the answer was given on (an inbox Answer), which may sit in any thread.
+     * Without it the gate's card in the flows inbox target is marked (an answer from the stream).
+     */
+    answeredCard?: { repo: InboxRepository; agentName: string; participantName: string; decisionId: string };
     runOptions?: Omit<RunFlowOptions, "dataRoot" | "inbox">;
   },
 ): Promise<RunFlowResult> {
@@ -768,7 +773,11 @@ export async function decideFlowFromUi(
     let cardError: unknown;
     if (result.accepted) {
       try {
-        await markDecisionCardAnswered(inbox, handoffId, choiceKey);
+        const card = params.answeredCard;
+        const cardTarget: InboxBridgeTarget = card
+          ? { inboxRoot: inbox.inboxRoot, agentName: card.agentName, participantName: card.participantName, repo: card.repo }
+          : inbox;
+        await markDecisionCardAnswered(cardTarget, handoffId, choiceKey, card?.decisionId);
       } catch (err) {
         cardError = err;
       }
@@ -858,6 +867,9 @@ export async function answerGrantGateCardFromInbox(params: {
   });
   await decideFlowFromUi({
     projectId, runId, handoffId, choiceKey, operator,
+    // Settle the card in the thread it was answered in; the run's notices keep the flows target.
+    answeredCard: { repo: params.repo, agentName: params.agentName, participantName: params.participantName,
+      decisionId: params.decisionId },
     ...(params.dataRoot !== undefined ? { dataRoot: params.dataRoot } : {}),
     ...(params.inbox ? { inbox: params.inbox } : {}),
     ...(params.runOptions ? { runOptions: params.runOptions } : {}),
