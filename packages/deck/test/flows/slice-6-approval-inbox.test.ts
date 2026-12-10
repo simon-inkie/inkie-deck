@@ -6,6 +6,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import YAML from "yaml";
 import { loadRunState } from "../../app/lib/flows/load-run.server.js";
+import { readFlowCardStream } from "../../app/lib/flows/reader.server.js";
+import type { CrashPoint } from "../../app/lib/flows/runner.server.js";
 import { decideFlowFromUi, resolveFlowsInboxTarget } from "../../app/lib/flows/ui-actions.server.js";
 import { OperatorVerificationError } from "../../app/lib/flows/operator-identity.server.js";
 import { mcUser } from "../../app/lib/instance.server.js";
@@ -159,5 +161,28 @@ describe("slice 6 grant gate cards answered from the inbox", { timeout: 60_000 }
     const operator = verifiedOperator(h, "grant_gate_answer", { projectId, runId: "stream", handoffId, choiceKey: "go" });
     await expect(decide(operator)).resolves.toMatchObject({ finalStatus: "finished" });
     expect((await gateCard(handoffId)).card?.answered).toBe("go");
+  });
+
+  it("PR fix 4: a grant run interrupted after handoff_sent offers Resume, and the retry delivers the card", async () => {
+    const hash = writeCatalogueFlow(h, "grant-gated", gatedFlow);
+    const grant = createGrant(h, { projectId, flowRef: "grant-gated", flowHash: hash });
+    const crash = (point: CrashPoint) => {
+      if (point === "K_AFTER_HANDOFF_SENT") throw new Error("interrupted after handoff_sent");
+    };
+    await expect(startUnderGrant(h, { runId: "undelivered", grantId: grant.grantId, flowRef: "grant-gated",
+      runOptions: { onCrashPoint: crash } })).rejects.toThrow(/after handoff_sent/);
+    const handoffId = loadRunState(projectId, "undelivered", { dataRoot: h.dataRoot }).state.activeHandoff!.handoffId;
+    expect(await gateCard(handoffId)).toBeUndefined();
+    const stream = readFlowCardStream(projectId, "undelivered", { dataRoot: h.dataRoot })!;
+    expect(stream.runStatus).toBe("waiting_decision");
+    expect(stream.grantResumable).toBe(true);
+
+    // Resume is the existing identical start retry; it writes the missing card once.
+    for (let i = 0; i < 2; i++) {
+      await expect(startUnderGrant(h, { runId: "undelivered", grantId: grant.grantId, flowRef: "grant-gated" }))
+        .resolves.toMatchObject({ finalStatus: "waiting_decision", created: false });
+    }
+    const blocks = await h.repo.readBlocks(h.inbox.agentName, h.inbox.participantName);
+    expect(blocks.filter((b) => b.card?.decisionId === handoffId)).toHaveLength(1);
   });
 });
