@@ -286,8 +286,10 @@ export function readFlowCardStream(
       readonly: true,
     });
     let hasRun = false;
+    let grantBound = false;
     try {
       hasRun = store.getRun(runId) !== null;
+      grantBound = hasRun && store.getGrantRun(runId) !== null;
     } finally {
       store.close();
     }
@@ -308,7 +310,16 @@ export function readFlowCardStream(
       events: loaded.events,
       state: loaded.state,
     });
-    return loaded.readOnly ? { ...stream, readOnly: true } : stream;
+    if (loaded.readOnly) return { ...stream, readOnly: true };
+    // Slice 6 G10: an interrupted grant-backed run (admitted, or running with no open gate, which
+    // includes an answer that is already durable) offers Resume through start-under-grant.
+    // A run waiting at a gate is offered Resume too: if the process stopped after the gate was
+    // recorded but before its inbox card was written, the identical start retry delivers the card
+    // (the runner writes it only when it is missing). The stream cannot tell a delivered card from a
+    // missing one without new delivery state, so Resume is offered for every waiting grant run.
+    const interrupted = loaded.state.status === "approved" || loaded.state.status === "running"
+      || loaded.state.status === "waiting_decision";
+    return grantBound ? { ...stream, grantResumable: interrupted } : stream;
   } catch (err) {
     throw classifyReaderError(err);
   }

@@ -138,6 +138,8 @@ export function FlowCardStream({ stream: initialStream }: FlowCardStreamProps) {
   const [pollError, setPollError] = useState<string | null>(null);
   const [submittingDecision, setSubmittingDecision] = useState(false);
   const [decisionError, setDecisionError] = useState<string | null>(null);
+  // Resume errors render beside the Resume button: a resumable run often has no active decision.
+  const [resumeError, setResumeError] = useState<string | null>(null);
 
   useEffect(() => {
     setStream(initialStream);
@@ -238,6 +240,29 @@ export function FlowCardStream({ stream: initialStream }: FlowCardStreamProps) {
     }
   }
 
+  // Slice 6 G10: Resume an interrupted grant-backed run through a verified start-under-grant retry.
+  async function handleGrantResume() {
+    if (submittingDecision || stream.approval?.by !== "standing_approval" || !stream.approval.scope) return;
+    const { projectId, runId } = stream;
+    setSubmittingDecision(true);
+    setResumeError(null);
+    try {
+      const res = await fetch("/api/flows", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({
+          intent: "start-under-grant", projectId, runId, grantId: stream.approval.scope, flowRef: stream.flowName,
+        }),
+      });
+      const payload = (await res.json()) as { ok?: boolean; error?: string };
+      if (!res.ok || !payload.ok) setResumeError(payload.error ?? "Could not resume the run.");
+    } catch {
+      setResumeError("Could not resume the run.");
+    } finally {
+      setSubmittingDecision(false);
+    }
+  }
+
   const handoffId = stream.readOnly ? undefined : stream.activeDecision?.handoffId;
 
   return (
@@ -275,7 +300,29 @@ export function FlowCardStream({ stream: initialStream }: FlowCardStreamProps) {
             Steps: {stream.budget.stepsUsed} / {stream.budget.stepsTotal} | Tokens:{" "}
             {stream.budget.tokensUsed} / {stream.budget.tokensTotal}
           </span>
+          {stream.approval?.by === "standing_approval" ? (
+            <span data-testid="flow-standing-approval">
+              Started under standing approval {stream.approval.scope} (seq {stream.approval.seq})
+            </span>
+          ) : null}
         </div>
+
+        {stream.grantResumable && !stream.readOnly ? (
+          <div className="mt-2">
+            <Button
+              data-testid="flow-grant-resume"
+              size="sm"
+              variant="outline"
+              disabled={submittingDecision}
+              onClick={() => void handleGrantResume()}
+            >
+              Resume under standing approval
+            </Button>
+            {resumeError ? (
+              <p data-testid="flow-grant-resume-error" role="alert" className="mt-1 text-xs text-destructive">{resumeError}</p>
+            ) : null}
+          </div>
+        ) : null}
 
         {stream.terminalReason === "runtime_adapter_missing" ? (
           <p role="status" className="mt-2 text-xs text-destructive">

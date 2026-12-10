@@ -27,7 +27,14 @@ app.use(express.static("public", { maxAge: "1h" }));
 app.use(morgan("tiny"));
 app.all("*", createRequestHandler({
   build,
-  getLoadContext: (request) => ({ socketAddress: request.socket.remoteAddress }),
+  // The full accepted socket tuple lets the flows operator probe map a loopback peer to its
+  // process (slice 6 G3): the peer's address and port, and the server's own address and port.
+  getLoadContext: (request) => ({
+    socketAddress: request.socket.remoteAddress,
+    socketPort: request.socket.remotePort,
+    socketLocalAddress: request.socket.localAddress,
+    socketLocalPort: request.socket.localPort,
+  }),
 }));
 
 let server;

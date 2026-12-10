@@ -31,7 +31,17 @@ import path from "node:path";
 import Database from "better-sqlite3";
 import { z } from "zod";
 import type { CheckStep, FlowDefinition, FlowEvent, FlowStep } from "./types.js";
-import { FlowEventSchema, FlowIdRegex, FlowRunMetadataSchema, FlowSha256Regex } from "./types.js";
+import {
+  FLOW_GRANT_OUTCOMES,
+  FlowEventSchema,
+  FlowGrantIdRegex,
+  FlowIdRegex,
+  FlowIsoTimestampRegex,
+  FlowRunMetadataSchema,
+  FlowSha256Regex,
+  isStandingApproval,
+  type FlowGrantOutcome,
+} from "./types.js";
 import {
   assertActiveOwnerLock,
   assertNoSymlinkInChain,
@@ -148,6 +158,79 @@ export interface FlowJudgeIntentRow {
   rule_floor: "continue" | "notify" | "decide" | "stop";
   reservation_tokens: number;
   created_at: number;
+}
+
+/** A standing-approval grant (slice 6 G1). Project-local; never exported with a run. */
+export interface FlowGrantRow {
+  grantId: string;
+  projectId: string;
+  flowHash: string;
+  allowedOutcomes: FlowGrantOutcome[];
+  budget: { tokens: number; steps: number };
+  expiresAt: string | null;
+  revokedAt: string | null;
+  createdBy: string;
+  createdAt: number;
+}
+
+/** The atomic binding of one run (the delivery key) to a grant, pin, approval and capped budget (G7, G8). */
+export interface FlowGrantRunRow {
+  runId: string;
+  grantId: string;
+  flowHash: string;
+  approvalSeq: number;
+  approvalHash: string;
+  budget: { tokens: number; steps: number };
+  createdAt: number;
+}
+
+export type FlowGrantRefusal =
+  | "unknown_grant"
+  | "wrong_project"
+  | "hash_mismatch"
+  | "outcome_not_allowed"
+  | "revoked"
+  | "expired";
+
+/** A grant does not (or no longer) cover the requested work (G4, G11). */
+export class FlowGrantRefusedError extends Error {
+  constructor(public readonly reason: FlowGrantRefusal, message?: string) {
+    super(message ?? `Standing approval refused: ${reason}`);
+    this.name = "FlowGrantRefusedError";
+  }
+}
+
+/** A start-under-grant delivery key was reused with a different grant, pin or run (G7). */
+export class FlowGrantConflictError extends Error {
+  constructor(public readonly runId: string, message: string) {
+    super(message);
+    this.name = "FlowGrantConflictError";
+  }
+}
+
+const FLOW_GRANT_MAX_TOKENS = 100_000_000;
+const FLOW_GRANT_MAX_STEPS = 10_000;
+
+/** Normalise a strict ISO timestamp to fixed 6-digit fractions so string comparison orders correctly. */
+function normaliseIso(timestamp: string): string {
+  return timestamp.replace(/(?:\.(\d{1,6}))?Z$/, (_, fraction: string = "") => `.${fraction.padEnd(6, "0")}Z`);
+}
+
+/**
+ * ONE grant admissibility rule (G4), shared by admission, resume, every dispatch admission
+ * and the pre-retention recheck. Returns the refusal, or null when the grant covers the work.
+ */
+export function evaluateGrantAdmission(
+  grant: FlowGrantRow | null,
+  params: { projectId: string; flowHash: string; at: string; outcome?: FlowGrantOutcome },
+): FlowGrantRefusal | null {
+  if (!grant) return "unknown_grant";
+  if (grant.projectId !== params.projectId) return "wrong_project";
+  if (grant.flowHash !== params.flowHash) return "hash_mismatch";
+  if (!grant.allowedOutcomes.includes(params.outcome ?? "local_commit_ready_for_review")) return "outcome_not_allowed";
+  if (grant.revokedAt !== null) return "revoked";
+  if (grant.expiresAt !== null && normaliseIso(params.at) >= normaliseIso(grant.expiresAt)) return "expired";
+  return null;
 }
 
 export class StepDeadlineExceededError extends Error {
@@ -691,6 +774,8 @@ interface TransitionContext {
   stepIndexById: Map<string, number>;
   hasPlanned: boolean;
   hasApproved: boolean;
+  /** Slice 6 G2: which approval variant the ledger recorded. */
+  approvalBy: "human" | "standing_approval" | null;
   hasStarted: boolean;
   hasRunFinished: boolean;
   hasStopJudgement: boolean;
@@ -749,6 +834,17 @@ interface TransitionContext {
   ) => void;
   verifyPublicArtefactShaOnDisk: (sha256: string, requireNonEmpty?: boolean) => void;
   historical?: boolean;
+  /** Slice 6 G2: live (non-historical) check that a standing approval names a grant covering the pin. */
+  verifyLiveGrant?: (scope: string, at: string) => void;
+  /**
+   * Slice 6 G4: live, in-transaction check that a grant-bound run's grant still covers it. Read
+   * inside the same BEGIN IMMEDIATE transaction as the dispatch admission, result publication
+   * (artefact and agent or check result) and a `done` finish, so a committed revocation or
+   * expiry blocks each of them. A no-op for runs without a binding.
+   */
+  admitGrantDispatch?: (at: string) => void;
+  /** Slice 6 G8: the capped budget bound at admission for a grant-bound run, if any. */
+  boundGrantBudget?: () => { tokens: number; steps: number } | null;
 }
 
 const COMMAND_CHECK_IDS = new Set(["typecheck", "test", "lint", "leak_scan", "build", "repro"]);
@@ -799,6 +895,16 @@ const TRANSITION_TABLE: { [K in FlowEvent["type"]]: TransitionRule<K> } = {
     if (ev.data.flowHash !== ctx.flowHash) {
       throw new IllegalFlowTransitionError(ctx.runId, "flow_approved flowHash does not match pinned flow_hash");
     }
+    // Slice 6 G2: the human payload is stamped by a person-facing path; the standing variant only
+    // by the runner, and live appends must name a grant that covers this exact pin.
+    if (isStandingApproval(ev.data)) {
+      if (ev.actor !== "runner") {
+        throw new IllegalFlowTransitionError(ctx.runId, "A standing approval is recorded by the runner only");
+      }
+      ctx.verifyLiveGrant?.(ev.data.scope, ev.at);
+    } else if (ev.actor !== "human") {
+      throw new IllegalFlowTransitionError(ctx.runId, "A human approval requires actor 'human'");
+    }
   },
 
   preanswer_given(ctx, ev) {
@@ -807,6 +913,10 @@ const TRANSITION_TABLE: { [K in FlowEvent["type"]]: TransitionRule<K> } = {
     }
     if (ev.actor !== "human") {
       throw new IllegalFlowTransitionError(ctx.runId, "Only a human can save a pre-answer");
+    }
+    // Slice 6 G5: a standing approval confers no pre-answer authority; its gates wait for a person.
+    if (ctx.approvalBy !== "human") {
+      throw new IllegalFlowTransitionError(ctx.runId, "A run under standing approval takes no pre-answers");
     }
     const step = ctx.stepById.get(ev.data.stepId);
     const question = step && getPlanningDecision(step);
@@ -822,9 +932,22 @@ const TRANSITION_TABLE: { [K in FlowEvent["type"]]: TransitionRule<K> } = {
     if (ctx.hasStarted) {
       throw new IllegalFlowTransitionError(ctx.runId, "run_started cannot be repeated once the run has started");
     }
-    // Major 3: Budget MUST match the pinned approved flow definition exactly (never caller-substituted)
+    // Major 3: Budget MUST match the pinned approved flow definition exactly (never caller-substituted).
+    // Slice 6 G8: under a standing approval it may be lower per dimension, never higher, and a live
+    // grant-bound run must record exactly the ceiling bound at admission.
     const pinnedBudget = resolvePinnedBudget(ctx.pinnedFlow);
-    if (ev.data.budget.tokens !== pinnedBudget.tokens || ev.data.budget.steps !== pinnedBudget.steps) {
+    if (ctx.approvalBy === "standing_approval") {
+      if (ev.data.budget.tokens > pinnedBudget.tokens || ev.data.budget.steps > pinnedBudget.steps) {
+        throw new IllegalFlowTransitionError(
+          ctx.runId,
+          `run_started budget (${ev.data.budget.tokens} tokens, ${ev.data.budget.steps} steps) exceeds pinned flow budget (${pinnedBudget.tokens} tokens, ${pinnedBudget.steps} steps)`
+        );
+      }
+      const bound = ctx.boundGrantBudget?.();
+      if (bound && (bound.tokens !== ev.data.budget.tokens || bound.steps !== ev.data.budget.steps)) {
+        throw new IllegalFlowTransitionError(ctx.runId, "run_started budget disagrees with the ceiling bound at grant admission");
+      }
+    } else if (ev.data.budget.tokens !== pinnedBudget.tokens || ev.data.budget.steps !== pinnedBudget.steps) {
       throw new IllegalFlowTransitionError(
         ctx.runId,
         `run_started budget (${ev.data.budget.tokens} tokens, ${ev.data.budget.steps} steps) disagrees with pinned flow budget (${pinnedBudget.tokens} tokens, ${pinnedBudget.steps} steps)`
@@ -845,6 +968,9 @@ const TRANSITION_TABLE: { [K in FlowEvent["type"]]: TransitionRule<K> } = {
     if (!ctx.hasStarted) {
       throw new IllegalFlowTransitionError(ctx.runId, "step_started requires run_started first");
     }
+    // Slice 6 G4: dispatch admission reads the grant inside this same BEGIN IMMEDIATE
+    // transaction, so a committed revocation (or expiry) blocks the dispatch.
+    ctx.admitGrantDispatch?.(ev.at);
     if (ctx.hasPendingDecide || ctx.hasPendingUnknown || ctx.openHandoff !== null) {
       throw new IllegalFlowTransitionError(ctx.runId, "step_started forbidden while waiting on decision or unknown outcome");
     }
@@ -914,6 +1040,8 @@ const TRANSITION_TABLE: { [K in FlowEvent["type"]]: TransitionRule<K> } = {
   },
 
   artefact_recorded(ctx, ev) {
+    // Slice 6 G4 (R1-3): a revoked or expired grant publishes no artefact.
+    ctx.admitGrantDispatch?.(ev.at);
     const attKey = `${ev.stepId}:${ev.attemptId}`;
     if (!ctx.startedAttempts.has(attKey) || ctx.settledAttempts.has(attKey)) {
       throw new IllegalFlowTransitionError(ctx.runId, `artefact_recorded requires active started attempt '${attKey}'`);
@@ -928,6 +1056,8 @@ const TRANSITION_TABLE: { [K in FlowEvent["type"]]: TransitionRule<K> } = {
   },
 
   check_result(ctx, ev) {
+    // Slice 6 G4 (R1-3): a revoked or expired grant retains no check result.
+    ctx.admitGrantDispatch?.(ev.at);
     const attKey = `${ev.stepId}:${ev.attemptId}`;
     if (!ctx.startedAttempts.has(attKey) || ctx.settledAttempts.has(attKey)) {
       throw new IllegalFlowTransitionError(ctx.runId, `check_result requires active started attempt '${attKey}'`);
@@ -938,6 +1068,9 @@ const TRANSITION_TABLE: { [K in FlowEvent["type"]]: TransitionRule<K> } = {
     }
     if (ctx.checkedAttempts.has(attKey)) {
       throw new IllegalFlowTransitionError(ctx.runId, `Attempt '${attKey}' already has a recorded check_result`);
+    }
+    if (ev.data.passed && ev.data.errorClass !== undefined) {
+      throw new IllegalFlowTransitionError(ctx.runId, "A passing check_result cannot carry an errorClass");
     }
 
     // Critical 2: Enforce the exact pinned check contract (declared run + against target) AND forbid
@@ -1036,6 +1169,10 @@ const TRANSITION_TABLE: { [K in FlowEvent["type"]]: TransitionRule<K> } = {
   },
 
   step_result(ctx, ev) {
+    // Slice 6 G4 (R1-3): a revoked or expired grant retains no agent or check result. A decision
+    // or handoff result records a person's answer and is not a scoped outcome.
+    const resultStepType = ctx.stepById.get(ev.stepId)?.type;
+    if (resultStepType === "agent" || resultStepType === "check") ctx.admitGrantDispatch?.(ev.at);
     const attKey = `${ev.stepId}:${ev.attemptId}`;
     if (!ctx.startedAttempts.has(attKey)) {
       throw new IllegalFlowTransitionError(ctx.runId, `Cannot record 'step_result' for unstarted attempt '${attKey}'`);
@@ -1382,6 +1519,8 @@ const TRANSITION_TABLE: { [K in FlowEvent["type"]]: TransitionRule<K> } = {
       );
     }
     if (ev.data.outcome === "done") {
+      // Slice 6 G4 (R1-3): a revoked or expired grant run never finishes as done.
+      ctx.admitGrantDispatch?.(ev.at);
       if (
         !ctx.hasStarted ||
         ctx.hasStopJudgement ||
@@ -1469,6 +1608,8 @@ class FlowsStoreImpl {
   #dataRoot?: string;
   #readonlyMode: boolean;
   #ownerLock?: OwnerLock;
+  /** Slice 6 G1: a grant-only writer, independent of the run owner lock; run mutations are refused. */
+  #grantWriter: boolean;
   public readonly dbPath: string;
   public readonly projectDir: string;
   public readonly projectId: string;
@@ -1478,20 +1619,21 @@ class FlowsStoreImpl {
     projectDir: string,
     flowsRoot: string,
     dataRoot: string | undefined,
-    options?: { readonly?: boolean; ownerLock?: OwnerLock },
+    options?: { readonly?: boolean; ownerLock?: OwnerLock; grantWriter?: boolean },
   ) {
     this.projectId = projectId;
     this.projectDir = projectDir;
     this.#dataRoot = dataRoot;
     this.#readonlyMode = options?.readonly ?? false;
     this.#ownerLock = options?.ownerLock;
+    this.#grantWriter = !this.#readonlyMode && options?.grantWriter === true && options.ownerLock === undefined;
     this.dbPath = assertNoSymlinkInChain(path.join(projectDir, "flows.db"), projectDir, {
       mustBeStrictDescendant: true,
     });
 
     checkFilesystemSafety(this.projectDir);
     checkFilesystemSafety(this.dbPath);
-    if (!this.#readonlyMode) {
+    if (!this.#readonlyMode && !this.#grantWriter) {
       assertActiveOwnerLock(this.#ownerLock, this.projectId, this.projectDir);
     }
 
@@ -1758,6 +1900,30 @@ class FlowsStoreImpl {
         reserve_tokens INTEGER NOT NULL DEFAULT 0 CHECK (reserve_tokens >= 0),
         created_at INTEGER NOT NULL,
         PRIMARY KEY (run_id, step_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS flow_grants (
+        grant_id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        flow_hash TEXT NOT NULL,
+        allowed_outcomes TEXT NOT NULL,
+        budget_tokens INTEGER NOT NULL CHECK (budget_tokens >= 0),
+        budget_steps INTEGER NOT NULL CHECK (budget_steps >= 0),
+        expires_at TEXT,
+        revoked_at TEXT,
+        created_by TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS grant_runs (
+        run_id TEXT PRIMARY KEY REFERENCES flow_runs(run_id),
+        grant_id TEXT NOT NULL REFERENCES flow_grants(grant_id),
+        flow_hash TEXT NOT NULL,
+        approval_seq INTEGER NOT NULL,
+        approval_hash TEXT NOT NULL,
+        budget_tokens INTEGER NOT NULL CHECK (budget_tokens >= 0),
+        budget_steps INTEGER NOT NULL CHECK (budget_steps >= 0),
+        created_at INTEGER NOT NULL
       );
 
       CREATE TABLE IF NOT EXISTS judge_intents (
@@ -2423,6 +2589,7 @@ class FlowsStoreImpl {
       stepIndexById,
       hasPlanned: false,
       hasApproved: false,
+      approvalBy: null,
       hasStarted: false,
       hasRunFinished: false,
       hasStopJudgement: false,
@@ -2521,15 +2688,32 @@ class FlowsStoreImpl {
       },
     };
 
+    if (!historical) {
+      // Slice 6 G2, G4 and G8: live grant checks read the grants table inside the append
+      // transaction. Imported (historical) history is validated without any local grant.
+      const liveStore = source.store;
+      // Expiry is judged on the server clock read inside this transaction, never on the event's
+      // `at`, which a caller may have taken before waiting for the write lock.
+      ctx.verifyLiveGrant = (scope) => liveStore.#assertGrantCovers(scope, flowHash);
+      ctx.admitGrantDispatch = () => {
+        const binding = liveStore.#readGrantRun(runId);
+        if (binding) liveStore.#assertGrantCovers(binding.grantId, flowHash);
+      };
+      ctx.boundGrantBudget = () => liveStore.#readGrantRun(runId)?.budget ?? null;
+    }
+
     const applyToCtx = (ev: FlowEvent) => {
       ctx.events.push(ev);
       if (ev.type === "run_planned") ctx.hasPlanned = true;
-      else if (ev.type === "flow_approved") ctx.hasApproved = true;
-      else if (ev.type === "run_started") {
+      else if (ev.type === "flow_approved") {
+        ctx.hasApproved = true;
+        ctx.approvalBy = isStandingApproval(ev.data) ? "standing_approval" : "human";
+      } else if (ev.type === "run_started") {
         ctx.hasStarted = true;
+        // Slice 6 G8: the recorded budget (validated by run_started above) is the ceiling.
         const pinnedBudget = resolvePinnedBudget(ctx.pinnedFlow);
-        ctx.budgetStepsRemaining = pinnedBudget.steps;
-        ctx.budgetTokensRemaining = pinnedBudget.tokens;
+        ctx.budgetStepsRemaining = Math.min(pinnedBudget.steps, ev.data.budget.steps);
+        ctx.budgetTokensRemaining = Math.min(pinnedBudget.tokens, ev.data.budget.tokens);
       } else if (ev.type === "run_finished") ctx.hasRunFinished = true;
       else if (ev.type === "step_started") {
         ctx.seenOccurrences.add(`${ev.stepId}:${ev.data.occurrence}`);
@@ -2918,6 +3102,268 @@ class FlowsStoreImpl {
     return this.#db
       .prepare(`SELECT * FROM flow_events WHERE run_id = ? ORDER BY seq ASC`)
       .all(runId) as FlowEventRow[];
+  }
+
+
+  // ---------------------------------------------------------------------------
+  // Slice 6 standing approval: grants (G1), admission binding (G7, G8)
+  // ---------------------------------------------------------------------------
+
+  #hasGrantTables(): boolean {
+    return Boolean(this.#db
+      .prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'grant_runs'`)
+      .get());
+  }
+
+  #readGrant(grantId: string): FlowGrantRow | null {
+    if (!FlowGrantIdRegex.test(grantId) || !this.#hasGrantTables()) return null;
+    const row = this.#db.prepare(`SELECT * FROM flow_grants WHERE grant_id = ?`).get(grantId) as
+      | {
+          grant_id: string; project_id: string; flow_hash: string; allowed_outcomes: string;
+          budget_tokens: number; budget_steps: number; expires_at: string | null; revoked_at: string | null;
+          created_by: string; created_at: number;
+        }
+      | undefined;
+    if (!row) return null;
+    const outcomes = (JSON.parse(row.allowed_outcomes) as unknown[])
+      .filter((o): o is FlowGrantOutcome => (FLOW_GRANT_OUTCOMES as readonly unknown[]).includes(o));
+    return {
+      grantId: row.grant_id,
+      projectId: row.project_id,
+      flowHash: row.flow_hash,
+      allowedOutcomes: outcomes,
+      budget: { tokens: row.budget_tokens, steps: row.budget_steps },
+      expiresAt: row.expires_at,
+      revokedAt: row.revoked_at,
+      createdBy: row.created_by,
+      createdAt: row.created_at,
+    };
+  }
+
+  #readGrantRun(runId: string): FlowGrantRunRow | null {
+    if (!this.#hasGrantTables()) return null;
+    const row = this.#db.prepare(`SELECT * FROM grant_runs WHERE run_id = ?`).get(runId) as
+      | {
+          run_id: string; grant_id: string; flow_hash: string; approval_seq: number; approval_hash: string;
+          budget_tokens: number; budget_steps: number; created_at: number;
+        }
+      | undefined;
+    if (!row) return null;
+    return {
+      runId: row.run_id,
+      grantId: row.grant_id,
+      flowHash: row.flow_hash,
+      approvalSeq: row.approval_seq,
+      approvalHash: row.approval_hash,
+      budget: { tokens: row.budget_tokens, steps: row.budget_steps },
+      createdAt: row.created_at,
+    };
+  }
+
+  /**
+   * Refuse unless the grant still covers this flow. Called only inside a write transaction; it
+   * reads the server clock itself, so expiry is judged at commit time on one clock, whatever
+   * timestamp the event being written carries.
+   */
+  #assertGrantCovers(grantId: string, flowHash: string): FlowGrantRow {
+    const grant = this.#readGrant(grantId);
+    const refusal = evaluateGrantAdmission(grant, { projectId: this.projectId, flowHash, at: new Date().toISOString() });
+    if (refusal) throw new FlowGrantRefusedError(refusal);
+    return grant!;
+  }
+
+  #assertGrantWritable(): void {
+    if (this.#readonlyMode) {
+      throw new Error(`FlowsStore for project '${this.projectId}' is read-only`);
+    }
+    this.#assertNotInTx();
+    if (!this.#grantWriter) {
+      assertActiveOwnerLock(this.#ownerLock, this.projectId, this.projectDir);
+    }
+  }
+
+  /**
+   * Create a grant for one exact flow hash (G1). The ID is store-minted; outcomes are the closed
+   * v1 set (G4). Callers must already hold a verified operator (G3); the store cannot prove a person.
+   */
+  public createGrant(params: {
+    flowHash: string;
+    allowedOutcomes: readonly string[];
+    budget: { tokens: number; steps: number };
+    expiresAt?: string;
+    createdBy: string;
+    now?: Date;
+  }): FlowGrantRow {
+    const flowHash = params.flowHash;
+    const outcomes = Array.from(params.allowedOutcomes);
+    const budget = { tokens: params.budget.tokens, steps: params.budget.steps };
+    const expiresAt = params.expiresAt;
+    const createdBy = params.createdBy;
+    const now = params.now ?? new Date();
+    this.#assertGrantWritable();
+    if (!FlowSha256Regex.test(flowHash)) throw new Error("A grant needs an exact 64-hex flow hash");
+    if (!FlowIdRegex.test(createdBy)) throw new Error("Invalid grant creator id");
+    if (outcomes.length === 0 || outcomes.length > FLOW_GRANT_OUTCOMES.length ||
+        new Set(outcomes).size !== outcomes.length ||
+        !outcomes.every((o) => (FLOW_GRANT_OUTCOMES as readonly string[]).includes(o))) {
+      throw new FlowGrantRefusedError("outcome_not_allowed", "Grant outcomes must come from the closed v1 set");
+    }
+    if (!Number.isInteger(budget.tokens) || !Number.isInteger(budget.steps) ||
+        budget.tokens < 0 || budget.steps < 0 ||
+        budget.tokens > FLOW_GRANT_MAX_TOKENS || budget.steps > FLOW_GRANT_MAX_STEPS) {
+      throw new Error("Grant budget must be bounded non-negative integers");
+    }
+    if (expiresAt !== undefined &&
+        (!FlowIsoTimestampRegex.test(expiresAt) || normaliseIso(expiresAt) <= normaliseIso(now.toISOString()))) {
+      throw new Error("Grant expiry must be a strict ISO timestamp in the future");
+    }
+    const grantId = `grant_${crypto.randomBytes(16).toString("hex")}`;
+    this.#runInTx(() => {
+      this.#db.prepare(
+        `INSERT INTO flow_grants (grant_id, project_id, flow_hash, allowed_outcomes, budget_tokens, budget_steps,
+           expires_at, revoked_at, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`
+      ).run(grantId, this.projectId, flowHash, JSON.stringify(outcomes), budget.tokens, budget.steps,
+        expiresAt ?? null, createdBy, now.getTime());
+    });
+    return this.#readGrant(grantId)!;
+  }
+
+  /**
+   * Revoke a grant (G1, G3). Commits in its own short BEGIN IMMEDIATE transaction, independent
+   * of the run owner lock; dispatch admission reads the grant in the same kind of transaction,
+   * so once this commits no further dispatch under the grant is admitted. Idempotent.
+   */
+  public revokeGrant(grantId: string, now: Date = new Date()): FlowGrantRow {
+    this.#assertGrantWritable();
+    return this.#runInTx(() => {
+      const grant = this.#readGrant(grantId);
+      if (!grant || grant.projectId !== this.projectId) throw new FlowGrantRefusedError("unknown_grant");
+      if (grant.revokedAt === null) {
+        this.#db.prepare(`UPDATE flow_grants SET revoked_at = ? WHERE grant_id = ?`).run(now.toISOString(), grantId);
+      }
+      return this.#readGrant(grantId)!;
+    });
+  }
+
+  public getGrant(grantId: string): FlowGrantRow | null {
+    this.#assertNotInTx();
+    return this.#readGrant(grantId);
+  }
+
+  public listGrants(): FlowGrantRow[] {
+    this.#assertNotInTx();
+    if (!this.#hasGrantTables()) return [];
+    const ids = this.#db.prepare(`SELECT grant_id FROM flow_grants ORDER BY created_at ASC, grant_id ASC`)
+      .all() as Array<{ grant_id: string }>;
+    return ids.map((r) => this.#readGrant(r.grant_id)!);
+  }
+
+  public getGrantRun(runId: string): FlowGrantRunRow | null {
+    this.#assertNotInTx(runId);
+    assertValidRunId(runId);
+    return this.#readGrantRun(runId);
+  }
+
+  /** The pre-retention and resume recheck (G4): null when the bound grant still covers the run. */
+  public checkGrantForRun(runId: string, at: string): FlowGrantRefusal | null {
+    this.#assertNotInTx(runId);
+    const binding = this.#readGrantRun(runId);
+    if (!binding) return null;
+    return evaluateGrantAdmission(this.#readGrant(binding.grantId), {
+      projectId: this.projectId,
+      flowHash: binding.flowHash,
+      at,
+    });
+  }
+
+  /**
+   * Admit a run under a grant (G6, G7, G8). The stable project and run ID is the delivery key:
+   * in ONE BEGIN IMMEDIATE transaction this validates the grant, pins the flow, records
+   * run_planned and the runner's standing flow_approved, and binds the key to the grant, pin,
+   * approval and capped budget. An identical retry returns the same binding; any conflicting
+   * reuse of the key is refused.
+   */
+  public admitGrantRun(params: {
+    runId: string;
+    grantId: string;
+    flowRef: string;
+    flowHash: string;
+    flowYamlBytes: string | Buffer;
+    source: "project" | "library" | "builtin";
+    expectedDecisions: string[];
+    at?: string;
+  }): FlowGrantRunRow & { created: boolean } {
+    const runId = params.runId;
+    const grantId = params.grantId;
+    const flowRef = params.flowRef;
+    const flowHash = params.flowHash;
+    const rawYaml = params.flowYamlBytes;
+    const source = params.source;
+    const expectedDecisions = Array.from(params.expectedDecisions);
+    const at = params.at ?? new Date().toISOString();
+
+    this.#assertWritableAndOwned();
+    assertValidRunId(runId);
+    if (!FlowGrantIdRegex.test(grantId)) throw new FlowGrantRefusedError("unknown_grant");
+    const yamlBuf = Buffer.isBuffer(rawYaml) ? Buffer.from(rawYaml) : Buffer.from(rawYaml, "utf8");
+    const calculatedHash = crypto.createHash("sha256").update(yamlBuf).digest("hex");
+    if (calculatedHash !== flowHash) {
+      throw new Error(`Flow hash mismatch: calculated ${calculatedHash}, provided ${flowHash}`);
+    }
+    const parsed = validateFlowYaml(yamlBuf.toString("utf8"));
+    if (!parsed.valid) throw new Error("Flow definition is invalid");
+
+    return this.#runInTx(() => {
+      assertActiveOwnerLock(this.#ownerLock, this.projectId, this.projectDir);
+      const existingBinding = this.#readGrantRun(runId);
+      if (existingBinding) {
+        if (existingBinding.grantId !== grantId || existingBinding.flowHash !== flowHash) {
+          throw new FlowGrantConflictError(runId, `Run '${runId}' is already bound to a different grant or pin`);
+        }
+        return { ...existingBinding, created: false };
+      }
+      if (this.#getRunInternal(runId)) {
+        throw new FlowGrantConflictError(runId, `Run '${runId}' already exists without a grant binding`);
+      }
+      const grant = this.#assertGrantCovers(grantId, flowHash);
+      const pinned = resolvePinnedBudget(parsed.flow);
+      const budget = {
+        tokens: Math.min(pinned.tokens, grant.budget.tokens),
+        steps: Math.min(pinned.steps, grant.budget.steps),
+      };
+      const nowMs = Date.now();
+      this.#db
+        .prepare(`INSERT OR IGNORE INTO pinned_flows (hash, bytes, created_at) VALUES (?, ?, ?)`)
+        .run(flowHash, yamlBuf, nowMs);
+      this.#db
+        .prepare(
+          `INSERT INTO flow_runs (
+             run_id, flow_hash, parent_run_id, owner_epoch, spec_version,
+             status, created_at, updated_at, metadata
+           ) VALUES (?, ?, NULL, 1, 1, 'planned', ?, ?, NULL)`
+        )
+        .run(runId, flowHash, nowMs, nowMs);
+      const planItem = parseAndFreezeAppendItem({
+        event: {
+          v: 1, runId, seq: 1, eventId: "ev_plan_1", prev: "0".repeat(64), at, actor: "runner",
+          type: "run_planned", data: { flowRef, flowHash, source, expectedDecisions },
+        },
+      }, runId);
+      const r1 = this.#appendItemsInOpenTx(runId, [planItem])[0]!;
+      const approveItem = parseAndFreezeAppendItem({
+        event: {
+          v: 1, runId, seq: 2, eventId: "ev_approve_2", prev: r1.hash, at, actor: "runner",
+          type: "flow_approved", data: { flowHash, by: "standing_approval", scope: grantId },
+        },
+      }, runId);
+      const r2 = this.#appendItemsInOpenTx(runId, [approveItem])[0]!;
+      this.#db.prepare(
+        `INSERT INTO grant_runs (run_id, grant_id, flow_hash, approval_seq, approval_hash, budget_tokens, budget_steps, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(runId, grantId, flowHash, r2.seq, r2.hash, budget.tokens, budget.steps, nowMs);
+      assertActiveOwnerLock(this.#ownerLock, this.projectId, this.projectDir);
+      return { ...this.#readGrantRun(runId)!, created: true };
+    });
   }
 
   public getEvents(runId: string, sinceSeq = 0): FlowEventRow[] {
@@ -3482,6 +3928,7 @@ class FlowsStoreImpl {
       this.#db.prepare(`DELETE FROM private_details WHERE run_id = ?`).run(runId);
       this.#db.prepare(`DELETE FROM judge_intents WHERE run_id = ?`).run(runId);
       this.#db.prepare(`DELETE FROM judge_profile_pins WHERE run_id = ?`).run(runId);
+      this.#db.prepare(`DELETE FROM grant_runs WHERE run_id = ?`).run(runId);
       this.#db.prepare(`DELETE FROM flow_artifacts WHERE run_id = ?`).run(runId);
       this.#db.prepare(`DELETE FROM flow_events WHERE run_id = ?`).run(runId);
       this.#db.prepare(`DELETE FROM flow_runs WHERE run_id = ?`).run(runId);
@@ -3609,6 +4056,32 @@ export function prepareFlowProjection(
     projection.resolvePin = () => pinnedBytes;
   }
   return projection;
+}
+
+/**
+ * Slice 6 G1: a grant-only writer on the project's flows.db. It needs no run owner lock, so a
+ * revocation can commit while a runner holds the owner lock mid-dispatch; it is refused every
+ * run mutation. Its short lock is SQLite's own BEGIN IMMEDIATE write transaction.
+ */
+export interface FlowGrantStore {
+  createGrant: FlowsStoreImpl["createGrant"];
+  revokeGrant: FlowsStoreImpl["revokeGrant"];
+  getGrant: FlowsStoreImpl["getGrant"];
+  listGrants: FlowsStoreImpl["listGrants"];
+  close(): void;
+}
+
+export function openFlowsGrantStore(projectId: string, options?: { dataRoot?: string }): FlowGrantStore {
+  const flowsRoot = resolveFlowsRootDir(options?.dataRoot);
+  const projectDir = resolveProjectDataDir(projectId, options?.dataRoot);
+  const store = new FlowsStoreImpl(projectId, projectDir, flowsRoot, options?.dataRoot, { grantWriter: true });
+  return {
+    createGrant: (params) => store.createGrant(params),
+    revokeGrant: (grantId, now) => store.revokeGrant(grantId, now),
+    getGrant: (grantId) => store.getGrant(grantId),
+    listGrants: () => store.listGrants(),
+    close: () => store.close(),
+  };
 }
 
 export function openFlowsStore(

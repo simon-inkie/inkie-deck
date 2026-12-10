@@ -38,6 +38,7 @@ import {
   type StepSignals,
 } from "./engine.js";
 import {
+  buildDeterministicApprovalNoticeId,
   buildDeterministicHandoffId,
   buildDeterministicNotifyCardId,
   countInvalidAnsweredDecisionCards,
@@ -57,18 +58,22 @@ import {
   type JudgeSettlement,
 } from "./judge.server.js";
 import { loadRunState, verifyArtifactFileOnDisk } from "./load-run.server.js";
+import { consumeVerifiedOperator } from "./operator-identity.server.js";
 import { acquireOwnerLock } from "./owner.server.js";
 import { resolvePinnedBudget, resolvePinnedCheckTarget } from "./replay.js";
 import {
   buildCollisionFreeArtifactId,
   defaultArtifactFilename,
+  FlowGrantRefusedError,
   openFlowsStore,
   StepDeadlineExceededError,
+  type FlowGrantRefusal,
   type FlowJudgeSettings,
   type FlowsStore,
 } from "./store.server.js";
 export { buildCollisionFreeArtifactId } from "./store.server.js";
 import {
+  FlowCheckErrorClassRegex,
   FlowGitShaRegex,
   FlowIdRegex,
   FlowSafePathSchema,
@@ -85,6 +90,7 @@ import {
   type FlowRunState,
   type FlowStep,
   type FlowStepStartedEvent,
+  isStandingApproval,
 } from "./types.js";
 import { JUDGE_ROLE, parseFlowYamlOrThrow } from "./validator.js";
 import {
@@ -193,6 +199,47 @@ class WorktreeOutcomeRejectedError extends Error {
     super(reason);
     this.name = "WorktreeOutcomeRejectedError";
   }
+}
+
+/** Slice 6 G4: the bound grant stopped covering the run before a result was retained. */
+class GrantRetentionRefusedError extends Error {
+  constructor(public readonly refusal: FlowGrantRefusal) {
+    super(`Standing approval no longer covers this run (${refusal})`);
+    this.name = "GrantRetentionRefusedError";
+  }
+}
+
+function grantStopReason(refusal: FlowGrantRefusal): "grant_revoked" | "grant_expired" {
+  return refusal === "expired" ? "grant_expired" : "grant_revoked";
+}
+
+/**
+ * Slice 6 G10: bound a check failure class for the public ledger. Classes outside the bounded
+ * shape (free text from a hook or suite) collapse to `unclassified` so nothing private leaks.
+ */
+function boundCheckErrorClass(raw: string | undefined): string | undefined {
+  if (raw === undefined) return undefined;
+  return FlowCheckErrorClassRegex.test(raw) ? raw : "unclassified";
+}
+
+/**
+ * Slice 6 G10: reconstruct the same-check failure count from the ledger, so a resume reaches the
+ * same repeated-check limit as an uninterrupted run. A legacy failure without an errorClass makes
+ * the count conservative: every prior failure for that check counts.
+ */
+export function countSameCheckFailures(
+  events: readonly FlowEvent[],
+  stepId: string,
+  errorClass: string | undefined,
+): number {
+  const prior = events.filter(
+    (e): e is Extract<FlowEvent, { type: "check_result" }> =>
+      e.type === "check_result" && e.stepId === stepId && !e.data.passed,
+  );
+  if (errorClass === undefined || prior.some((e) => e.data.errorClass === undefined)) {
+    return prior.length + 1;
+  }
+  return prior.filter((e) => e.data.errorClass === errorClass).length + 1;
 }
 
 class MissingRuntimeAdapterError extends Error {
@@ -504,7 +551,11 @@ async function replayCommittedNotifyCards(params: {
     (ev): ev is Extract<FlowEvent, { type: "judgement" }> =>
       ev.type === "judgement" && ev.data.final === "notify",
   );
-  if (notifyJudgements.length === 0) return [];
+  const standingApproval = events.find(
+    (ev): ev is Extract<FlowEvent, { type: "flow_approved" }> =>
+      ev.type === "flow_approved" && isStandingApproval(ev.data),
+  );
+  if (notifyJudgements.length === 0 && !standingApproval) return [];
 
   const hashBySeq = new Map<number, string>();
   for (const row of store.getEvents(runId)) {
@@ -512,6 +563,34 @@ async function replayCommittedNotifyCards(params: {
   }
 
   const failures: NotifyReplayFailure[] = [];
+  // Slice 6 G9: each accepted unattended start posts one notice linked to the approval's run ID,
+  // sequence and hash. It is delivered only from the committed ledger, so a failed write is
+  // retried here (before any further dispatch) until it lands.
+  const approvalHash = standingApproval ? hashBySeq.get(standingApproval.seq) : undefined;
+  if (standingApproval && approvalHash) {
+    const actionId = buildDeterministicApprovalNoticeId(runId, standingApproval.seq, approvalHash);
+    try {
+      await emitNotifyCardToInbox({
+        target: inbox,
+        actionId,
+        runId,
+        headSeq: standingApproval.seq,
+        headHash: approvalHash,
+        stepId: "flow",
+        reasonCode: "standing_approval",
+        summary: `Flow run ${runId} started unattended under standing approval ${isStandingApproval(standingApproval.data) ? standingApproval.data.scope : ""}.`,
+        nowIso,
+      });
+    } catch (err) {
+      if (!continueOnError) throw err;
+      failures.push({
+        seq: standingApproval.seq,
+        stepId: "flow",
+        actionId,
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
   for (const ev of notifyJudgements) {
     const headHash = hashBySeq.get(ev.seq);
     if (!headHash) continue;
@@ -690,29 +769,38 @@ function completeHandoffFollowUp(params: {
     if (step.type === "decision") {
       const opt = step.options.find((o) => o.key === choiceKey);
       if (opt?.end === "done") {
-        store.appendChainedBatch(runId, [
-          (seq, prev) => ({
-            event: {
-              v: 1, runId, seq, eventId: nextEventId("ev_res", seq), prev, at: nowIso,
-              actor: "runner", type: "step_result", stepId, attemptId,
-              data: { outputs: { status: "ok", choice: choiceKey }, tokensUsed: 0, wallTimeMs: 1 },
-            },
-          }),
-          (seq, prev) => ({
-            event: {
-              v: 1, runId, seq, eventId: nextEventId("ev_judge", seq), prev, at: nowIso,
-              actor: "system", type: "judgement", stepId, attemptId,
-              data: { final: "continue", ruleHits: ["step_passed"], reasonCodes: ["ok"], engineTokens: 0 },
-            },
-          }),
-          (seq, prev) => ({
-            event: {
-              v: 1, runId, seq, eventId: nextEventId("ev_fin", seq), prev, at: nowIso,
-              actor: "system", type: "run_finished",
-              data: { outcome: "done", reasonCode: "completed" },
-            },
-          }),
-        ]);
+        const finishWith = (data: { outcome: "done"; reasonCode: "completed" } | { outcome: "stopped"; reasonCode: "grant_revoked" | "grant_expired" }) =>
+          store.appendChainedBatch(runId, [
+            (seq, prev) => ({
+              event: {
+                v: 1, runId, seq, eventId: nextEventId("ev_res", seq), prev, at: nowIso,
+                actor: "runner", type: "step_result", stepId, attemptId,
+                data: { outputs: { status: "ok", choice: choiceKey }, tokensUsed: 0, wallTimeMs: 1 },
+              },
+            }),
+            (seq, prev) => ({
+              event: {
+                v: 1, runId, seq, eventId: nextEventId("ev_judge", seq), prev, at: nowIso,
+                actor: "system", type: "judgement", stepId, attemptId,
+                data: { final: "continue", ruleHits: ["step_passed"], reasonCodes: ["ok"], engineTokens: 0 },
+              },
+            }),
+            (seq, prev) => ({
+              event: {
+                v: 1, runId, seq, eventId: nextEventId("ev_fin", seq), prev, at: nowIso,
+                actor: "system", type: "run_finished",
+                data,
+              },
+            }),
+          ]);
+        try {
+          finishWith({ outcome: "done", reasonCode: "completed" });
+        } catch (err) {
+          // Slice 6 G4 (R1-3): the answer is recorded, but a revoked or expired grant run stops
+          // instead of finishing as done (the store checks the grant inside the transaction).
+          if (!(err instanceof FlowGrantRefusedError)) throw err;
+          finishWith({ outcome: "stopped", reasonCode: grantStopReason(err.reason) });
+        }
         return;
       }
 
@@ -1030,6 +1118,12 @@ export function submitHandoffReturn(params: {
   note?: string;
   resolution?: "answered" | "dismissed" | "expired";
   dataRoot?: string;
+  /**
+   * Slice 6 G3, G5 and G11: a human answer or dismissal of a decision gate on a grant-backed run
+   * requires a VerifiedOperator minted for this exact answer; its server-owned ID is stamped and
+   * `actorId` is ignored. Without one the return is refused before anything is recorded.
+   */
+  operator?: unknown;
 }): { accepted: boolean; rejectReason?: string; activeHandoffExpired?: true } {
   if (!FlowIdRegex.test(params.handoffId)) {
     throw new Error(`Invalid handoffId '${params.handoffId}'`);
@@ -1101,6 +1195,15 @@ export function submitHandoffReturn(params: {
     if (isTerminal) {
       return { accepted: false, rejectReason: "late_return" };
     }
+    let stampedActorId = params.actorId;
+    if (sentEv && sentEv.data.kind === "decision" && resolution !== "expired" && store.getGrantRun(params.runId)) {
+      stampedActorId = consumeVerifiedOperator(params.operator, "grant_gate_answer", {
+        projectId: params.projectId,
+        runId: params.runId,
+        handoffId: params.handoffId,
+        choiceKey: params.choiceKey,
+      }).operatorId;
+    }
     if (!sentEv) {
       return recordRejection("unknown_handoff", latestStarted?.stepId, latestStarted?.attemptId);
     }
@@ -1148,7 +1251,7 @@ export function submitHandoffReturn(params: {
           handoffId: params.handoffId,
           choiceKey: params.choiceKey,
           resolution,
-          actorId: params.actorId,
+          actorId: stampedActorId,
         },
       },
       params.note !== undefined ? { privateDetail: params.note } : undefined,
@@ -1171,7 +1274,6 @@ export async function runFlow(
 ): Promise<RunFlowResult> {
   const lock = acquireOwnerLock(projectId, options.dataRoot);
   const dispatchedSteps: Array<{ stepId: string; attemptId: string; occurrence: number }> = [];
-  const checkErrorClassesByStep = new Map<string, Map<string, number>>();
 
   const fireCrash = (point: CrashPoint) => {
     options.onCrashPoint?.(point);
@@ -1198,6 +1300,20 @@ export async function runFlow(
       (flow.limits?.step_timeout_min ? Math.round(flow.limits.step_timeout_min * 60_000) : 5_000);
     let events = loaded.events;
     let state = loaded.state;
+
+    // Slice 6 G4 and G9: a run approved under a standing approval runs only with its local grant
+    // binding, and only with an inbox to carry its notices and human gates.
+    const grantBinding = store.getGrantRun(runId);
+    const standingApproved = events.some((e) => e.type === "flow_approved" && isStandingApproval(e.data));
+    if (standingApproved && (!grantBinding || grantBinding.flowHash !== loaded.run.flow_hash)) {
+      throw new Error(`Flow run '${runId}' carries a standing approval without a matching local grant binding`);
+    }
+    if (grantBinding && !options.inbox) {
+      throw new Error(`Flow run '${runId}' runs under a standing approval and needs an inbox target`);
+    }
+    if (grantBinding && options.inbox) {
+      options = { ...options, inbox: { ...options.inbox, grantProjectId: projectId } };
+    }
 
     const runStore = store;
     const reloadRun = () => {
@@ -1317,6 +1433,26 @@ export async function runFlow(
       };
     };
 
+    /** Slice 6 G4: stop a grant-bound run at a clean boundary once the grant no longer covers it. */
+    const stopForGrant = (refusal: FlowGrantRefusal): RunFlowResult => {
+      const head = findHead(runStore, runId);
+      runStore.appendEvent({
+        v: 1, runId, seq: head.seq + 1, eventId: nextEventId("ev_fin", head.seq + 1), prev: head.hash, at: nowIso(),
+        actor: "system", type: "run_finished",
+        data: { outcome: "stopped", reasonCode: grantStopReason(refusal) },
+      });
+      reloadRun();
+      return haltResult();
+    };
+
+    /** Slice 6 G9: deliver every committed notice (approval and notify) before further dispatch. */
+    const deliverGrantNotices = async () => {
+      if (!grantBinding || !options.inbox) return;
+      await replayCommittedNotifyCards({
+        store: runStore, runId, events, inbox: options.inbox, nowIso: nowIso(), continueOnError: false,
+      });
+    };
+
     /**
      * Slice 6 J4 to J6: commit a judge settlement. The step_result is solo; the judgement carries
      * the charged engineTokens and the private judgement.yaml, so it may only head its batch.
@@ -1420,6 +1556,13 @@ export async function runFlow(
 
     // 2b. Handle waiting_decision (Slice 1a unknown/artefact_missing vs Slice 2 handoff/inbox bridge)
     if (state.status === "waiting_decision") {
+      // Slice 6 G4: a waiting grant run whose grant no longer covers it is refused before anything
+      // is written (no ledger event, no inbox card), so Resume cannot report success under a revoked
+      // or expired grant. It cannot be stopped here: run_finished is barred while a gate is open.
+      if (grantBinding) {
+        const refusal = store.checkGrantForRun(runId, nowIso());
+        if (refusal) throw new FlowGrantRefusedError(refusal);
+      }
       const hasUnknownOutcome = events.some((e) => e.type === "step_outcome_unknown");
       if (hasUnknownOutcome || state.activeDecision?.reasonCode === "artefact_missing") {
         store.checkpointPassive();
@@ -1555,7 +1698,13 @@ export async function runFlow(
           fireCrash("K_AFTER_INBOX_CARD_WRITTEN");
         }
 
-        const res = await readDecisionCardResolution(options.inbox, active.handoffId);
+        const rawRes = await readDecisionCardResolution(options.inbox, active.handoffId);
+        // Slice 6 G11: a grant-backed run never takes its human answers from the inbox file (any
+        // same-user process can write it). The card is posted for routing; the answer must arrive
+        // through the verified decide path (G3), so here an inbox answer counts as unanswered.
+        const res: typeof rawRes = grantBinding && rawRes.status !== "pending"
+          ? { status: "pending", cardPresent: true }
+          : rawRes;
         if (res.status === "answered") {
           if (!active.optionKeys.includes(res.choiceKey)) {
             const safeAttempted = FlowIdRegex.test(res.choiceKey) ? res.choiceKey : "invalid";
@@ -1722,10 +1871,17 @@ export async function runFlow(
       throw new Error(`Flow run '${runId}' is not approved for pinned flow_hash '${loaded.run.flow_hash}'`);
     }
 
+    // Slice 6 G4: recheck the grant at resume; an unstarted run stops before run_started.
+    if (grantBinding && state.status === "approved") {
+      const refusal = store.checkGrantForRun(runId, nowIso());
+      if (refusal) return stopForGrant(refusal);
+    }
+
     // 3. Emit run_started if approved but not yet running
     if (state.status === "approved") {
       const head = findHead(store, runId);
-      const initialBudget = resolvePinnedBudget(flow);
+      // Slice 6 G8: a grant-bound run records the lower of pinned and grant ceilings bound at admission.
+      const initialBudget = grantBinding ? grantBinding.budget : resolvePinnedBudget(flow);
       store.appendEvent({
         v: 1,
         runId,
@@ -2319,11 +2475,22 @@ export async function runFlow(
         };
       }
 
-      const intent = store.allocateAndAppendStepIntent({
-        runId,
-        stepId: step.id,
-        at: nowIso(),
-      });
+      // Slice 6 G9: committed notices land before any further dispatch on a grant-bound run.
+      await deliverGrantNotices();
+
+      // Slice 6 G4: for a grant-bound run the store re-reads the grant inside this intent's
+      // BEGIN IMMEDIATE transaction; a committed revocation or expiry refuses the dispatch.
+      let intent: ReturnType<FlowsStore["allocateAndAppendStepIntent"]>;
+      try {
+        intent = store.allocateAndAppendStepIntent({
+          runId,
+          stepId: step.id,
+          at: nowIso(),
+        });
+      } catch (err) {
+        if (grantBinding && err instanceof FlowGrantRefusedError) return stopForGrant(err.reason);
+        throw err;
+      }
       dispatchedSteps.push({
         stepId: step.id,
         attemptId: intent.attemptId,
@@ -2821,6 +2988,13 @@ export async function runFlow(
 
             if (signal.aborted || Date.now() > deadlineMs) {
               throw new StepTimeoutError(step.id, stepTimeoutMs);
+            }
+
+            // Slice 6 G4: recheck the grant before retaining anything from this dispatch. A
+            // revocation that committed while the attempt ran settles it and stops the run.
+            if (grantBinding) {
+              const refusal = runStore.checkGrantForRun(runId, nowIso());
+              if (refusal) throw new GrantRetentionRefusedError(refusal);
             }
 
             const rawOutputs: Record<string, string> = { ...(adapterOutputs ?? {}) };
@@ -3364,6 +3538,10 @@ export async function runFlow(
               signals,
             });
 
+            // Slice 6 G4 (R1-3): the local branch commit is the grant's scoped outcome. Its retention
+            // follows the durable publication decision: the step_result above committed only
+            // because the store found the grant covering the run inside that transaction, so a
+            // revocation is ordered either before it (no result, no branch) or after it.
             if (
               decision.final !== "stop" &&
               !decision.shouldRewind &&
@@ -3589,21 +3767,10 @@ export async function runFlow(
         } else if (stepWorkOutcome.kind === "check") {
           const { primaryCheckId, targetSha, passed, errorClass } = stepWorkOutcome;
 
-          let sameCheckFailCount = 0;
-          if (!passed) {
-            const classMap = checkErrorClassesByStep.get(step.id) ?? new Map<string, number>();
-            checkErrorClassesByStep.set(step.id, classMap);
-            if (errorClass !== undefined) {
-              const prevCount = classMap.get(errorClass) ?? 0;
-              sameCheckFailCount = prevCount + 1;
-              classMap.set(errorClass, sameCheckFailCount);
-            } else {
-              const priorFails = events.filter(
-                (e) => e.type === "step_failed" && e.stepId === step.id,
-              ).length;
-              sameCheckFailCount = priorFails + 1;
-            }
-          }
+          // Slice 6 G10: the failure class is persisted (bounded) on the check_result, and the
+          // same-check count is reconstructed from the ledger, so a resume does not reset it.
+          const recordedErrorClass = passed ? undefined : boundCheckErrorClass(errorClass);
+          const sameCheckFailCount = passed ? 0 : countSameCheckFailures(events, step.id, recordedErrorClass);
 
           const hookSignals = options.evaluateSignals
             ? await options.evaluateSignals({
@@ -3640,7 +3807,7 @@ export async function runFlow(
               event: {
                 v: 1, runId, seq, eventId: nextEventId("ev_chk", seq), prev, at: tsIso,
                 actor: "runner", type: "check_result", stepId: step.id, attemptId: intent.attemptId,
-                data: { checkId: primaryCheckId, targetSha, passed },
+                data: { checkId: primaryCheckId, targetSha, passed, ...(recordedErrorClass ? { errorClass: recordedErrorClass } : {}) },
               },
             }),
           ];
@@ -3876,7 +4043,12 @@ export async function runFlow(
         }
       } catch (err) {
         const adapterMissing = err instanceof MissingRuntimeAdapterError;
-        if (adapterMissing || err instanceof WorktreeOutcomeRejectedError || err instanceof GitDiffEvidenceError) {
+        // Slice 6 G4 (R1-3): a refusal from the pre-retention read, or from the store's in-transaction
+        // grant check on the artefact or result, settles the attempt and stops the run.
+        const grantRefused = err instanceof GrantRetentionRefusedError
+          ? grantStopReason(err.refusal)
+          : grantBinding && err instanceof FlowGrantRefusedError ? grantStopReason(err.reason) : undefined;
+        if (adapterMissing || grantRefused || err instanceof WorktreeOutcomeRejectedError || err instanceof GitDiffEvidenceError) {
           keepWorktreeBranch = false;
           const tsIso = nowIso();
           store.appendChainedBatch(runId, [
@@ -3893,8 +4065,8 @@ export async function runFlow(
                 actor: "system", type: "judgement", stepId: step.id, attemptId: intent.attemptId,
                 data: {
                   final: "stop",
-                  ruleHits: ["step_failed_recovery"],
-                  reasonCodes: [adapterMissing ? "runtime_adapter_missing" : "execution_error"],
+                  ruleHits: grantRefused ? ["grant_invalid"] : ["step_failed_recovery"],
+                  reasonCodes: [grantRefused ?? (adapterMissing ? "runtime_adapter_missing" : "execution_error")],
                   engineTokens: 0,
                 },
               },
@@ -3903,7 +4075,10 @@ export async function runFlow(
               event: {
                 v: 1, runId, seq, eventId: nextEventId("ev_fin", seq), prev, at: tsIso,
                 actor: "system", type: "run_finished",
-                data: { outcome: "stopped", reasonCode: adapterMissing ? "runtime_adapter_missing" : "unrecoverable_failure" },
+                data: {
+                  outcome: "stopped",
+                  reasonCode: grantRefused ?? (adapterMissing ? "runtime_adapter_missing" : "unrecoverable_failure"),
+                },
               },
             }),
           ]);
@@ -4062,17 +4237,24 @@ export async function runFlow(
 
     // 6. All steps complete -> commit run_finished, checkpoint WAL, and release lock (K10)
     const head = findHead(store, runId);
-    store.appendEvent({
-      v: 1,
-      runId,
-      seq: head.seq + 1,
-      eventId: nextEventId("ev_fin", head.seq + 1),
-      prev: head.hash,
-      at: nowIso(),
-      actor: "system",
-      type: "run_finished",
-      data: { outcome: "done", reasonCode: "completed" },
-    });
+    try {
+      store.appendEvent({
+        v: 1,
+        runId,
+        seq: head.seq + 1,
+        eventId: nextEventId("ev_fin", head.seq + 1),
+        prev: head.hash,
+        at: nowIso(),
+        actor: "system",
+        type: "run_finished",
+        data: { outcome: "done", reasonCode: "completed" },
+      });
+    } catch (err) {
+      // Slice 6 G4 (R1-3): the store checks the grant inside this transaction; a revoked or
+      // expired grant run stops instead of finishing as done.
+      if (grantBinding && err instanceof FlowGrantRefusedError) return stopForGrant(err.reason);
+      throw err;
+    }
     store.checkpointPassive();
 
     const finalLoaded = loadRunState(projectId, runId, { dataRoot: options.dataRoot });

@@ -20,6 +20,13 @@ export const FlowSafePathRegex = /^[A-Za-z0-9._/-]{1,128}$/;
 export const FlowPrivateRefRegex = /^priv_[a-f0-9]{32}$/;
 export const FlowEffectKeyRegex = /^eff_[a-f0-9]{24}$/;
 export const FlowIsoTimestampRegex = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$/;
+/** Store-minted opaque standing-approval grant ID (slice 6 G1). Never carries caller text. */
+export const FlowGrantIdRegex = /^grant_[a-f0-9]{32}$/;
+/**
+ * Bounded check failure class (slice 6 G10): a check id or hook token, optionally followed by
+ * one `:` and a short token, e.g. `test:exit_1` or `repro:repro_failed_on_head`.
+ */
+export const FlowCheckErrorClassRegex = /^[a-z0-9_]{1,32}(?::[a-z0-9_]{1,48})?$/;
 
 export const FlowIdSchema = z.string().regex(FlowIdRegex, "Must be a valid identifier (/^[a-z0-9_-]{1,64}$/)");
 export const FlowSha256Schema = z.string().regex(FlowSha256Regex, "Must be a 64-character hex SHA-256 string");
@@ -44,6 +51,12 @@ export const FlowRepoPathSchema = z
 export const FlowPrivateRefSchema = z.string().regex(FlowPrivateRefRegex, "Must be an opaque CSPRNG private ref (priv_<32 hex>)");
 export const FlowEffectKeySchema = z.string().regex(FlowEffectKeyRegex, "Must be a deterministic effect key (eff_<24 hex>)");
 export const FlowIsoTimestampSchema = z.string().regex(FlowIsoTimestampRegex, "Must be a strict ISO-8601 UTC timestamp");
+export const FlowGrantIdSchema = z.string().regex(FlowGrantIdRegex, "Must be a store-minted grant id (grant_<32 hex>)");
+export const FlowCheckErrorClassSchema = z.string().regex(FlowCheckErrorClassRegex, "Must be a bounded check error class");
+/** Slice 6 G4: the closed set of outcomes a standing approval may cover in v1. */
+export const FLOW_GRANT_OUTCOMES = ["local_commit_ready_for_review"] as const;
+export const FlowGrantOutcomeSchema = z.enum(FLOW_GRANT_OUTCOMES);
+export type FlowGrantOutcome = z.infer<typeof FlowGrantOutcomeSchema>;
 export const FlowBuiltInCheckIdSchema = z.enum([
   "check_exists",
   "check_nonempty",
@@ -72,12 +85,33 @@ export const FlowRunPlannedDataSchema = z
   })
   .strict();
 
-export const FlowApprovedDataSchema = z
+/** The legacy human approval payload, kept byte-for-byte (slice 6 G2). */
+export const FlowHumanApprovalDataSchema = z
   .object({
     flowHash: FlowSha256Schema,
     actorId: FlowIdSchema,
   })
   .strict();
+
+/**
+ * Slice 6 G2: a run admitted under a standing approval. Emitted by the runner only; `scope` is
+ * the opaque store-minted grant id, never free text.
+ */
+export const FlowStandingApprovalDataSchema = z
+  .object({
+    flowHash: FlowSha256Schema,
+    by: z.literal("standing_approval"),
+    scope: FlowGrantIdSchema,
+  })
+  .strict();
+
+export const FlowApprovedDataSchema = z.union([FlowHumanApprovalDataSchema, FlowStandingApprovalDataSchema]);
+export type FlowApprovedData = z.infer<typeof FlowApprovedDataSchema>;
+export type FlowStandingApprovalData = z.infer<typeof FlowStandingApprovalDataSchema>;
+
+export function isStandingApproval(data: FlowApprovedData): data is FlowStandingApprovalData {
+  return "by" in data && data.by === "standing_approval";
+}
 
 export const FlowPreanswerGivenDataSchema = z
   .object({
@@ -126,6 +160,8 @@ export const FlowCheckResultDataSchema = z
     targetSha: FlowSha256Schema,
     passed: z.boolean(),
     privateDetailRef: FlowPrivateRefSchema.optional(),
+    /** Slice 6 G10: bounded failure class, recorded on failed checks only. */
+    errorClass: FlowCheckErrorClassSchema.optional(),
   })
   .strict();
 
@@ -206,6 +242,8 @@ export const FlowRuleHitSchema = z.enum([
   // Slice 6 judge node hits: the model raised the outcome, or the engine floored a failed judgement
   "judge_verdict",
   "unsupported_judgement",
+  // Slice 6 standing approval: the grant no longer covers further work
+  "grant_invalid",
 ]);
 export type FlowRuleHit = z.infer<typeof FlowRuleHitSchema>;
 
@@ -260,11 +298,14 @@ export const FlowReasonCodeSchema = z.enum([
   "other",
   // Slice 6: reserved for the engine when a judge verdict cannot be trusted (never model-authored)
   "unsupported_judgement",
+  // Slice 6 standing approval: reserved for the runner when a grant stops covering the run
+  "grant_revoked",
+  "grant_expired",
 ]);
 export type FlowReasonCode = z.infer<typeof FlowReasonCodeSchema>;
 
 /** Reason codes a judge verdict may carry: the closed set minus engine-reserved codes. */
-export const FlowJudgeReasonCodeSchema = FlowReasonCodeSchema.exclude(["unsupported_judgement"]);
+export const FlowJudgeReasonCodeSchema = FlowReasonCodeSchema.exclude(["unsupported_judgement", "grant_revoked", "grant_expired"]);
 export type FlowJudgeReasonCode = z.infer<typeof FlowJudgeReasonCodeSchema>;
 
 export const FLOW_JUDGE_MAX_READS = 16;
@@ -427,6 +468,8 @@ export const FlowRunFinishedDataSchema = z
       "decision_dismissed",
       "operator_stopped",
       "operator_dropped",
+      "grant_revoked",
+      "grant_expired",
     ]),
   })
   .strict();
@@ -776,6 +819,10 @@ export interface FlowRunState {
   stepStates: Record<string, StepState>;
   budgetUsed: { tokens: number; steps: number };
   budgetRemaining: { tokens: number; steps: number };
+  /** Slice 6 G8: the ceiling in force, read from run_started once recorded (pinned before). */
+  budgetCeiling?: { tokens: number; steps: number };
+  /** Slice 6 G2: the recorded approval, displayed read-only (no local grant needed). */
+  approval?: { by: "human" | "standing_approval"; seq: number; scope?: string } | null;
   recordedArtefacts: Record<string, { sha256: string; sizeBytes: number; stepId?: string }>;
   runPlanned: {
     flowRef: string;

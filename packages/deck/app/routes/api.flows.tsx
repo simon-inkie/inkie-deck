@@ -6,6 +6,8 @@
  * GET /api/flows?project=P        -> { ok: true, project: P, runs }
  * GET /api/flows?project=P&run=R  -> { ok: true, stream } or 404
  * POST /api/flows                 -> same-origin guarded plan, approve, preanswer, start, decide, project or import
+ * POST grant-create, grant-revoke, start-under-grant (slice 6) -> verified operator only (see
+ *   operator-identity.server.ts); a decide on a grant-backed run needs one too
  * Non-GET/HEAD in loader or non-POST in action -> 405 Allow: GET, POST
  *
  * SEAM RULE: no fs imports, no env-root literals in the route.
@@ -29,7 +31,14 @@ import {
   readFlowCardStream,
 } from "~/lib/flows/reader.server";
 import {
+  OperatorVerificationError,
+  verifyOperatorRequest,
+  type FlowOperatorOperation,
+} from "~/lib/flows/operator-identity.server";
+import {
   ArtifactVerificationError,
+  FlowGrantConflictError,
+  FlowGrantRefusedError,
   FlowProjectionError,
   HashChainCorruptionError,
   IllegalFlowTransitionError,
@@ -38,15 +47,22 @@ import {
 } from "~/lib/flows/store.server";
 import {
   approveFlowFromUi,
+  createFlowGrantFromUi,
   decideFlowFromUi,
   FlowDecisionConflictError,
   FlowDuplicateRunError,
+  FlowGrantIneligibleError,
+  FlowGrantRunRequiresVerifiedStartError,
   FlowNotApprovedError,
+  grantCreateFields,
   InvalidFlowUiActionError,
+  isGrantBackedRun,
   listFlowLaunchCatalog,
   planFlowFromUi,
+  revokeFlowGrantFromUi,
   saveFlowPreanswerFromUi,
   startFlowFromUi,
+  startFlowUnderGrantFromUi,
   transferFlowProgress,
 } from "~/lib/flows/ui-actions.server";
 import { requireSameOriginWrite } from "~/lib/request-origin.server";
@@ -75,6 +91,26 @@ function methodNotAllowed(): Response {
 }
 
 function mapErrorResponse(err: unknown, fallbackMessage: string): Response {
+  if (err instanceof OperatorVerificationError) {
+    return json(
+      {
+        ok: false,
+        error: err.message,
+        operatorRefusal: err.reason,
+        ...(err.challengeId ? { confirmationRequired: true, challengeId: err.challengeId } : {}),
+      },
+      403,
+    );
+  }
+  if (err instanceof FlowGrantRefusedError || err instanceof FlowGrantIneligibleError) {
+    return json({ ok: false, error: err.message, reason: err.reason }, 409);
+  }
+  if (err instanceof FlowGrantConflictError) {
+    return json({ ok: false, error: "The run ID is already bound to a different grant or run." }, 409);
+  }
+  if (err instanceof FlowGrantRunRequiresVerifiedStartError) {
+    return json({ ok: false, error: "This run is under standing approval; resume it with start-under-grant." }, 409);
+  }
   if (err instanceof FlowProjectionError) {
     return json({ ok: false, error: err.message, rejectedLines: err.rejectedLines }, 422);
   }
@@ -162,6 +198,24 @@ function optionalString(value: unknown): string | undefined {
 function optionalRawString(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined;
   return value.trim().length > 0 ? value : undefined;
+}
+
+function optionalCount(value: unknown): number | undefined {
+  if (typeof value === "number") return value;
+  if (typeof value === "string" && /^\d{1,12}$/.test(value.trim())) return Number(value.trim());
+  return undefined;
+}
+
+function optionalList(value: unknown): string[] | undefined {
+  if (Array.isArray(value)) return value.filter((v): v is string => typeof v === "string");
+  const raw = optionalString(value);
+  return raw ? raw.split(",").map((v) => v.trim()).filter(Boolean) : undefined;
+}
+
+function readConfirmation(body: Record<string, unknown>): { challengeId: string; code: string } | undefined {
+  const challengeId = optionalString(body["challengeId"]);
+  const code = optionalString(body["confirmationCode"]);
+  return challengeId && code ? { challengeId, code } : undefined;
 }
 
 async function readActionBody(request: Request): Promise<Record<string, unknown> | null> {
@@ -263,7 +317,8 @@ export async function action({ request, context }: Route.ActionArgs) {
 
   const intent = optionalString(body["intent"]);
   if (intent !== "plan" && intent !== "approve" && intent !== "preanswer" && intent !== "start" && intent !== "decide" &&
-      intent !== "project" && intent !== "import") {
+      intent !== "project" && intent !== "import" && intent !== "grant-create" && intent !== "grant-revoke" &&
+      intent !== "start-under-grant") {
     return json(
       { ok: false, error: "Unsupported flow action intent." },
       400,
@@ -271,6 +326,38 @@ export async function action({ request, context }: Route.ActionArgs) {
   }
 
   const projectId = optionalString(body["projectId"]);
+  // Slice 6 G3: the identity is minted from the request by the server; body actorId is ignored.
+  const verify = (operation: FlowOperatorOperation, fields: Record<string, unknown>) =>
+    verifyOperatorRequest({ request, context, operation, fields, confirmation: readConfirmation(body) });
+
+  if (intent === "grant-create" || intent === "grant-revoke") {
+    if (!projectId) return json({ ok: false, error: "projectId is required." }, 400);
+    try {
+      if (intent === "grant-revoke") {
+        const grantId = optionalString(body["grantId"]) ?? "";
+        const operator = verify("grant_revoke", { projectId, grantId });
+        return json({ ok: true, grant: revokeFlowGrantFromUi({ projectId, grantId, operator }) });
+      }
+      const flowRef = optionalString(body["flowRef"]);
+      const flowHash = optionalString(body["flowHash"]);
+      const tokens = optionalCount(body["budgetTokens"]);
+      const steps = optionalCount(body["budgetSteps"]);
+      const allowedOutcomes = optionalList(body["allowedOutcomes"]) ?? ["local_commit_ready_for_review"];
+      const expiresAt = optionalString(body["expiresAt"]);
+      if (!flowRef || !flowHash || tokens === undefined || steps === undefined) {
+        return json({ ok: false, error: "flowRef, flowHash, budgetTokens and budgetSteps are required." }, 400);
+      }
+      const params = {
+        projectId, flowRef, flowHash, allowedOutcomes, budget: { tokens, steps },
+        ...(expiresAt ? { expiresAt } : {}),
+      };
+      const operator = verify("grant_create", grantCreateFields(params));
+      return json({ ok: true, grant: createFlowGrantFromUi({ ...params, operator }) });
+    } catch (err) {
+      return mapErrorResponse(err, "Could not process grant action.");
+    }
+  }
+
   const runId = optionalString(body["runId"]);
   if (!projectId || !runId) {
     return json({ ok: false, error: "projectId and runId are required." }, 400);
@@ -304,13 +391,28 @@ export async function action({ request, context }: Route.ActionArgs) {
       return json({ ok: true, ...result });
     }
 
+    if (intent === "start-under-grant") {
+      const grantId = optionalString(body["grantId"]);
+      const flowRef = optionalString(body["flowRef"]);
+      if (!grantId || !flowRef) {
+        return json({ ok: false, error: "grantId and flowRef are required." }, 400);
+      }
+      const operator = verify("start_under_grant", { projectId, runId, grantId, flowRef });
+      const result = await startFlowUnderGrantFromUi({ projectId, runId, grantId, flowRef, operator });
+      return json({ ok: true, ...result });
+    }
+
     if (intent === "decide") {
       const handoffId = optionalString(body["handoffId"]);
       const choiceKey = optionalString(body["choiceKey"]);
       if (!handoffId || !choiceKey) {
         return json({ ok: false, error: "handoffId and choiceKey are required." }, 400);
       }
-      const result = await decideFlowFromUi({ projectId, runId, handoffId, choiceKey });
+      // Slice 6 G5 and G11: an answer to a grant-run gate needs a verified operator.
+      const operator = isGrantBackedRun(projectId, runId)
+        ? verify("grant_gate_answer", { projectId, runId, handoffId, choiceKey })
+        : undefined;
+      const result = await decideFlowFromUi({ projectId, runId, handoffId, choiceKey, ...(operator ? { operator } : {}) });
       return json({ ok: true, ...result, stream: readFlowCardStream(projectId, runId) });
     }
 

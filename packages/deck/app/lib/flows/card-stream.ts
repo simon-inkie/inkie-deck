@@ -83,6 +83,16 @@ export interface FlowCardStreamView {
   terminalOutcome: string | null;
   terminalReason: string | null;
   budget: FlowBudgetSummary;
+  /**
+   * Slice 6 G2 and G9: the recorded approval. A standing approval shows its opaque grant scope;
+   * imported history shows it read-only without a local grant.
+   */
+  approval?: { by: "human" | "standing_approval"; seq: number; scope?: string } | null;
+  /**
+   * Slice 6 G10: an interrupted grant-backed run that a verified operator may resume through an
+   * identical start-under-grant retry. Set by the reader when the run is grant-bound locally.
+   */
+  grantResumable?: boolean;
   planningCard: FlowPlanningCard;
   planningDecisions?: FlowPlanningDecision[];
   stepCards: FlowStepCard[];
@@ -215,7 +225,8 @@ export function projectFlowCardStream(params: {
   state: FlowRunState;
 }): FlowCardStreamView {
   const { projectId, runId, flowHash, flow, events, state } = params;
-  const pinnedBudget = resolvePinnedBudget(flow);
+  // Slice 6 G8: totals come from the recorded ceiling (run_started), falling back to the pin.
+  const pinnedBudget = state.budgetCeiling ?? resolvePinnedBudget(flow);
   const approved = events.some((ev) => ev.type === "flow_approved");
   const headSeq = events.length > 0 ? events[events.length - 1]!.seq : 0;
   const maxAttempts = flow.limits?.max_attempts ?? null;
@@ -339,6 +350,7 @@ export function projectFlowCardStream(params: {
     eventCount: events.length,
     terminalOutcome: state.terminalOutcome,
     terminalReason: state.terminalReason,
+    approval: state.approval ?? null,
     budget: {
       tokensUsed: state.budgetUsed.tokens,
       tokensTotal: pinnedBudget.tokens,

@@ -26,8 +26,8 @@ record each start, and route human decisions through the inbox.
 
 - **G1.** Decided: keep grants in a project-local `flows.db` table across runs. A grant has a store-minted opaque ID, project ID, exact flow hash, allowed outcomes, budget, optional expiry and revocation state. Grant revocation commits under its own short lock, independent of the run owner lock. Projection exports only the run's approval envelope in G2. Test: grant store and projection fixture reopens the database and exports a run. Deliberate failure: include the grant record in the export. (`store.server.ts:1438`, `runner.server.ts:1140`, `store.server.ts:1444-1447`, `.specs/155-flows-slice-4/SPEC.md:28`)
 - **G2.** Decided: extend `flow_approved` with a strict standing approval variant `{ flowHash, by: standing_approval, scope: <opaque grant id> }`, emitted by the runner. Preserve the legacy human payload and exact-pin validation. Import validates the envelope and displays recorded approval in read-only history without a local grant. Test: approval ledger fixture round-trips both variants and refuses legacy mutations, free-text scope and execution after import. Deliberate failure: allow import to start a grant-backed run. (`types.ts:63`, `store.server.ts:758`, `.specs/155-flows-slice-4/SPEC.md:22`)
-- **G3.** <a name="g3"></a>Decided (2026-12-07): include same-user operator-verification controls (per-operation out-of-band confirmation for grant creation), configurable so an operator can enable or disable them (enabled by default; disabling explicitly accepts and documents the same-user OS shell limit). Existing approve, decide and preanswer paths prove no person: they accept a loopback request with no Origin header (`request-origin.server.ts:34`) and stamp `human` (`ui-actions.server.ts:453`, `store.server.ts:1857`). Grant creation and revocation, `start-under-grant`, and answers to grant-run gates and inbox cards stay disabled until verified operator identity handling is in place. A caller-supplied `actorId`, loopback or same-origin is never proof. The boundary must always hold against remote callers, cross-origin callers and Deck-launched runtimes, regardless of whether the same-user confirmation control is enabled or disabled. Revocation commits under G1's short lock. The runner rechecks the grant under G4 before each dispatch and before retaining the result. A successful revocation bars later dispatch and scoped outcome publication. Settle any already-dispatched attempt and stop the run before its next action. Test: identity and revocation fixture covers Deck-launched runtime, remote and cross-origin refusals, same-user confirmation enabled and disabled modes, plus revocation during dispatch. Deliberate failure: accept a caller-supplied `actorId` as human proof. (`api.flows.tsx:295`, `ui-actions.server.ts:401`, `request-origin.server.ts:8`, `request-origin.server.ts:54`, #155)
-- **G4.** Decided: v1 grant outcomes are the closed set `local_commit_ready_for_review`. A run may retain a local branch commit and finish at a ready-to-review diff. Push, merge, send and deploy stay human. Recheck the exact hash, project, allowed outcome, revocation and expiry at admission, resume, each dispatch and before retaining the result. Order revocation and dispatch admission so a committed revocation blocks further work. Test: scope fixture verifies local branch retention and blocks out-of-scope effects. Deliberate failure: remove the pre-dispatch expiry check. (`worktree.server.ts:338`, #155)
+- **G3.** <a name="g3"></a>Decided (2026-12-07): include same-user operator-verification controls (per-operation out-of-band confirmation for grant creation), configurable so an operator can enable or disable them (enabled by default; disabling explicitly accepts and documents the same-user OS shell limit). Existing approve, decide and preanswer paths prove no person: they accept a loopback request with no Origin header (`request-origin.server.ts:34`) and stamp `human` (`ui-actions.server.ts:453`, `store.server.ts:1857`). Grant creation and revocation, `start-under-grant`, and answers to grant-run gates and inbox cards stay disabled until verified operator identity handling is in place. A caller-supplied `actorId`, loopback or same-origin is never proof. The boundary must always hold against remote callers, cross-origin callers and Deck-launched runtimes, regardless of whether the same-user confirmation control is enabled or disabled. Revocation commits under G1's short lock. The runner rechecks the grant under G4 before each dispatch. A successful revocation bars later dispatch and later authorisation of scoped output (G4's one durable point), and the run stops before its next action. A non-judge agent or check attempt already dispatched settles without publication: its result is not retained as reviewable output, and its token reservation is charged once. A revocation that lands during a judge attempt is not covered by this settlement (R2-4, ticketed). Test: identity and revocation fixture covers Deck-launched runtime, remote and cross-origin refusals, same-user confirmation enabled and disabled modes, plus revocation during dispatch. Deliberate failure: accept a caller-supplied `actorId` as human proof. (`api.flows.tsx:295`, `ui-actions.server.ts:401`, `request-origin.server.ts:8`, `request-origin.server.ts:54`, #155)
+- **G4.** Decided: v1 grant outcomes are the closed set `local_commit_ready_for_review`. A run may retain a local branch commit and finish at a ready-to-review diff. Push, merge, send and deploy stay human. Recheck the exact hash, project, allowed outcome, revocation and expiry at admission, resume and each dispatch. A grant authorises ready-for-review output only through grant-checked ledger appends (`artefact_recorded`, `step_result`, `run_finished(done)`), each checked in the same transaction as its own append. A committed revocation or expiry before the append bars that output: the step fails and the run stops with `grant_revoked` or `grant_expired`. Work in flight at revocation may leave private staging (an unpublished file, receipt or worktree). Before the stop, worktree recovery handles it; `purgeRun` clears artefact files and receipts. A crash after the stop commit needs manual Git cleanup, because terminal Resume returns without cleanup (`runner.server.ts:1395`). The `flow-...` branch is created at dispatch (`worktree.server.ts:217`), kept only after `step_result` commits, and rolled back best-effort on revocation. It is reviewable output only when that record exists. End-to-end retention needs the grant Start route to wire the workspace (R1-4). Order revocation and dispatch admission so a committed revocation blocks further work. Test: scope fixture verifies local branch retention and blocks out-of-scope effects, and checks that (a) revocation before the durable append leaves no recorded artefact, result or branch, (b) revocation after the last step stops the run instead of finishing `done`, (c) pending, not yet existing: staging left by a crash after the stop is cleaned up (needs R1-4 workspace wiring, and a post-stop crash currently needs manual Git cleanup). Deliberate failures: remove the pre-dispatch expiry check; keep the branch when `step_result` does not commit. (`worktree.server.ts:338`, #155)
 - **G5.** Decided: a grant-backed run may reach an `always: decide` step and wait there for a fresh human answer from a verified operator under [G3](#g3). The existing `decideFlowFromUi` path stamps `human` without verifying that identity. Standing approval and pre-answers confer no authority at that gate. An unanswered gate cannot advance the flow. Test: assert the store refuses a live-only pre-answer save (`store.server.ts:776`). Then use a synthetic ledger already carrying a saved event to assert that the `always: decide` guard refuses to apply the saved answer (`decisions.ts:132`). The ticket-to-PR fixture reaches `ready` and stays waiting until a verified operator answers. Deliberate failure: allow the saved choice to settle `always: decide`. (`decisions.ts:55`, `runner.server.ts:595`, `.specs/155-flows-slice-5/SPEC.md:36`)
 - **G6.** Decided: option A, add a local, same-origin `start-under-grant` POST action alongside Start. Check direct loopback and the existing same-origin guard. The action selects an existing grant and its exact eligible catalogue definition. Trigger sources go to slice 7. (`api.flows.tsx:252`, `request-origin.server.ts:8`, `validator.ts:109`, #155)
 - **G7.** Decided: use the stable project and run ID as the delivery key. Validate the grant and atomically bind that key to the grant ID, pin and approval before dispatch. Identical retries return the same run and can recover pending delivery. Conflicting reuse is refused. Test: duplicate-start fixture races two requests and retries after commit before response. Deliberate failure: make an identical retry allocate a fresh run ID. (`runner.server.ts:400`, `store.server.ts:1641`)
@@ -43,15 +43,17 @@ record each start, and route human decisions through the inbox.
 
 ## Test plan
 
-Run the named cases above in `test/flows/slice-6-judge.test.ts` and
-`test/flows/slice-6-grants.test.ts` against synthetic flow definitions,
+Run the named cases above in `test/flows/slice-6-judge.test.ts`,
+`test/flows/slice-6-approval.test.ts` (G1 to G3, G6 to G8) and
+`test/flows/slice-6-approval-gates.test.ts` (G4, G5, G9 to G11) and
+`test/flows/slice-6-approval-ui.test.tsx` (stream approval and Resume) against synthetic flow definitions,
 recorded evidence, temporary stores and worktrees, fake adapters and a fixture
 inbox. Exercise the real flow action, runner, replay and projection boundaries.
 Apply and reverse each deliberate failure in isolation. Use no live agents,
 provider calls or external writes.
 
 ```sh
-pnpm -C packages/deck exec vitest run test/flows/slice-6-judge.test.ts test/flows/slice-6-grants.test.ts
+pnpm -C packages/deck exec vitest run test/flows/slice-6-judge.test.ts test/flows/slice-6-approval.test.ts test/flows/slice-6-approval-gates.test.ts test/flows/slice-6-approval-ui.test.tsx
 ```
 
 ## Follow-ups
@@ -109,3 +111,120 @@ pnpm -C packages/deck exec vitest run test/flows/slice-6-judge.test.ts test/flow
   stop, since nothing was dispatched.
 - G8 dependency: reservations are checked against the pinned flow budget;
   grant ceilings follow in Part 2.
+
+### 2026-12-09: Standing approval implementation (G1 to G11)
+
+- G1: grants live in `flow_grants`, bindings in `grant_runs`, both in the
+  project `flows.db`. IDs are `grant_` plus 32 hex, minted by the store.
+  Grant writes use a grant-only connection (`openFlowsGrantStore`) with its
+  own `BEGIN IMMEDIATE`, so revocation commits while a runner holds the owner
+  lock. The export carries only the run's `flow_approved` envelope.
+- G2: `flow_approved` is a strict union of the legacy human payload and
+  `{ flowHash, by: standing_approval, scope }`. The standing variant is
+  runner-only and, live, must name a local grant covering the pin; historical
+  import validates the shape without a grant. The stream shows the recorded
+  approval. Plain Start refuses a grant-backed run.
+- G3: `operator-identity.server.ts` mints a single-use `VerifiedOperator`
+  bound to the digest of one operation (60 s). Remote, cross-origin (no
+  Origin, or `Sec-Fetch-Site` other than `same-origin`) and Deck-launched
+  runtime callers are refused in both modes. Grant creation adds an
+  out-of-band code from a pluggable verifier (local console implementation,
+  code on stderr); on by default, off with `DECK_FLOWS_GRANT_CONFIRMATION=0`,
+  which accepts the documented same-user OS shell limit. The runtime probe
+  maps the loopback peer port through `/proc` to a process and refuses when
+  it or an ancestor carries `DECK_PTY_SESSION_ID`; it fails closed when it
+  cannot map the peer.
+- G4: dispatch admission re-reads the grant inside the `step_started`
+  transaction; resume and pre-retention (agent result and local branch)
+  recheck it. A refused attempt is settled with `step_failed`, a `stop`
+  judgement (`ruleHits: [grant_invalid]`) and `run_finished` with
+  `grant_revoked` or `grant_expired`. Grant-eligible definitions must have
+  `output.kind` absent or `branch_ready`.
+- G5: the store refuses `preanswer_given` on a standing-approval run. Gate
+  answers on grant runs go through `submitHandoffReturn` with a verified
+  operator, whose server-owned ID is stamped.
+- G6/G7: `start-under-grant` resolves the exact catalogue definition, then
+  `admitGrantRun` pins, plans, records the standing approval and binds the
+  run in one transaction. An identical retry returns the same run (or
+  `inProgress` while it runs); a different grant or pin, or a run without a
+  binding, is a conflict.
+- G8: the bound budget is min(pinned, grant) per dimension, recorded on
+  `run_started`; replay and the stream read it, and J6 reservations are
+  checked against it.
+- G9: the approval notice ID is `act_` plus 20 hex of sha256 over the run
+  ID, approval sequence and hash; it uses step `flow` and reason
+  `standing_approval`. Committed notices are delivered before each dispatch
+  on a grant run, and a failure stops the start until a retry delivers it.
+  The missing-claim and unanswered paths record their notices as ledger
+  `judgement(final: notify)` events, so this replay covers them by
+  construction; the proofs exercise the approval notice and one step notice.
+- G10: `check_result` carries an optional bounded `errorClass`
+  (`unclassified` when out of shape); same-check counts are rebuilt from the
+  ledger, counting all prior failures when any lacks a class. Resume is an
+  identical start-under-grant retry; the stream offers it for an admitted or
+  running grant run, including one with a durable answer.
+- G11: eligibility is re-resolved from the catalogue on every start and
+  retry, never from the ledger `source`. Drafts, inline YAML and unknown
+  references, and a catalogue file whose name differs from its `flow:` name
+  (the run records `flow.flow`, so Resume could not re-resolve it), are
+  `not_in_catalogue`. Inbox-file answers on grant runs count
+  as unanswered; the card is posted for routing only.
+- Deliberate failures: each applied alone, red, restored, green. G6 has no
+  named failure; dropping the loopback refusal was used. G2 and G8 have a
+  second barrier (missing binding conflict; the store's ceiling rule), so
+  their red shows the first barrier gone, not an unguarded dispatch.
+- Gaps: the dev server load context carries no peer port, and the runtime
+  probe reads `/proc` (Linux only), so grant operations are refused on the
+  dev server and on macOS or Windows; only `DECK_PTY_SESSION_ID`
+  marks a Deck runtime (PTY and ACP launches both set it); runtime
+  permission requests are unchanged; a revocation that commits between the
+  pre-retention check and the retaining commit is caught at the next
+  dispatch, not before retention. `type: flow` steps do not validate today,
+  so the dynamic-children refusal is defence in depth.
+- Depends on Part 1 (J6 reservations, judge settlement). Trigger sources
+  stay in slice 7.
+
+### 2026-12-09: Part 2 review pass 1 fixes (R1-1 to R1-3)
+
+- R1-1: the runtime probe matches the complete accepted socket tuple (the
+  caller's address and port as the row's local endpoint, the server's as its
+  remote endpoint; the production load context now carries the server's
+  local address and port). More than one matching socket, no owner, an
+  unreadable or unparseable ancestor stat, or an ancestry walk that does not
+  reach init is `unknown`. A socket held by several processes is classified
+  by every holder.
+- R1-2: decision cards for grant runs carry `flow-project-id` and
+  `flow-grant`. A thread Answer on such a card is checked against the ledger
+  (head sequence and hash, open handoff, offered choice), needs a verified
+  operator and settles through the verified decide path; the card is marked
+  answered only after settlement. Refusals leave it open; free-text and
+  pushback replies are refused on grant gates. Dismiss is unchanged (the run
+  still treats it as unanswered).
+- R1-3: the store checks the grant inside the transaction that commits
+  `artefact_recorded`, `check_result`, an agent or check `step_result`, and
+  `run_finished(done)`. A refused result settles the attempt and stops the
+  run with the grant reason; a refused `done` (last step or a verified
+  `end: done` answer) stops it instead. Branch retention follows the
+  committed result rather than a separate read. Decision and handoff results
+  record a person's answer and are not checked.
+
+### 2026-12-09: Part 2 review pass 2 fix (R2-3)
+
+- R2-3: an inbox Answer on a grant gate clears the card only when its own
+  answer settled the gate; an expired gate returns 409 and keeps the card
+  open, while the resumed run still records the expiry and its stop.
+
+### 2026-12-09: G3/G4 revocation guarantee narrowed (maintainer decision, option A)
+
+- Review passes 1 and 2 (R1-3, R2-5, R2-6) showed the runner cannot make a file write, receipt or Git branch atomic with a ledger commit. G3 and G4 now promise grant-checked ledger appends rather than atomic publication. Before the stop, worktree recovery and `purgeRun` clear staging; a post-stop crash needs manual Git cleanup. The branch is kept only after `step_result` commits, with best-effort rollback on revocation. Test (c) is pending and needs R1-4 workspace wiring. R2-4 (revocation during a judge attempt) stays ticketed. Wording corrected after review pass 3 (R3-1, R3-2, R3-3).
+
+### 2026-12-10: Part 2 PR review fixes (six rows)
+
+- Runtime probe: a process whose environment is unreadable and whose `/proc/<pid>/status` shows a different owner uid than the server skips only its marker check; the walk continues through its stat, so a marked ancestor above it (a runtime's `sudo` child) is still a runtime, and reaching init gives `not_runtime`. An unreadable same-user or unverifiable process, or an unreadable stat, still fails closed. EACCES fixtures in the tuple probe test. (A first version stopped the walk at the foreign process, which accepted a runtime's `sudo` child; corrected in a follow-up commit.)
+- Grant cards are addressed to `mcUser(env)`, the participant the thread view uses, including when `MC_USER` is unset.
+- An accepted decide on a grant run marks the gate's latest inbox card answered once; a refusal leaves it open. The inbox Answer path relies on the same call. Not handled: a crash between the durable answer and the card write (to be ticketed).
+- R2-1: an inbox Answer marks the exact card it was given on, in that thread's repo, agent and participant, through the same single card-answer call; the stream path still marks the gate's card in the flows inbox target, and the resumed run's notices still go to the flows target.
+- Resume is offered for grant runs in `waiting_decision`. It is the existing identical start retry, which writes the card only if missing. No delivery state was added, so the stream cannot tell a delivered card from a missing one and offers Resume for every waiting grant run; a retry with the card present is a no-op.
+- Resume errors render beside the Resume button, visible without an active decision.
+- F2: a waiting grant run whose grant is revoked or expired is refused at `runFlow` entry with `FlowGrantRefusedError`, using the existing run grant check, before any write (no ledger event, no inbox card). It is not stopped there because `run_finished` is barred while a gate is open. Consequences: a gate under a dead grant no longer records its `on_unanswered` expiry when resumed, and its card is not re-delivered; the run stays waiting. The decide path after an accepted answer is unaffected (the answer is committed first, so the run is no longer waiting) and still stops for the grant as in R1-3. The approved-state check is unchanged.
+- The in-transaction grant check reads the server clock itself; the event `at` no longer decides expiry. Event timestamps are unchanged. No existing test relied on injecting `at` for expiry: the G4 expiry test waits in real time and G11 fakes `Date`, both of which still refuse.
