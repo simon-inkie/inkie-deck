@@ -138,6 +138,8 @@ export function FlowCardStream({ stream: initialStream }: FlowCardStreamProps) {
   const [pollError, setPollError] = useState<string | null>(null);
   const [submittingDecision, setSubmittingDecision] = useState(false);
   const [decisionError, setDecisionError] = useState<string | null>(null);
+  // Resume errors render beside the Resume button: a resumable run often has no active decision.
+  const [resumeError, setResumeError] = useState<string | null>(null);
 
   useEffect(() => {
     setStream(initialStream);
@@ -243,7 +245,7 @@ export function FlowCardStream({ stream: initialStream }: FlowCardStreamProps) {
     if (submittingDecision || stream.approval?.by !== "standing_approval" || !stream.approval.scope) return;
     const { projectId, runId } = stream;
     setSubmittingDecision(true);
-    setDecisionError(null);
+    setResumeError(null);
     try {
       const res = await fetch("/api/flows", {
         method: "POST",
@@ -253,9 +255,9 @@ export function FlowCardStream({ stream: initialStream }: FlowCardStreamProps) {
         }),
       });
       const payload = (await res.json()) as { ok?: boolean; error?: string };
-      if (!res.ok || !payload.ok) setDecisionError(payload.error ?? "Could not resume the run.");
+      if (!res.ok || !payload.ok) setResumeError(payload.error ?? "Could not resume the run.");
     } catch {
-      setDecisionError("Could not resume the run.");
+      setResumeError("Could not resume the run.");
     } finally {
       setSubmittingDecision(false);
     }
@@ -316,6 +318,9 @@ export function FlowCardStream({ stream: initialStream }: FlowCardStreamProps) {
             >
               Resume under standing approval
             </Button>
+            {resumeError ? (
+              <p data-testid="flow-grant-resume-error" role="alert" className="mt-1 text-xs text-destructive">{resumeError}</p>
+            ) : null}
           </div>
         ) : null}
 

@@ -63,4 +63,26 @@ describe("slice 6 standing approval stream", { timeout: 60_000 }, () => {
       intent: "start-under-grant", projectId, runId: "ui-run", grantId: grant.grantId, flowRef: "grant-simple",
     });
   });
+
+  it("PR fix 5: shows a refused or failed Resume beside the button when there is no active decision", async () => {
+    const hash = writeCatalogueFlow(h, "grant-simple", simpleGrantFlow());
+    const grant = createGrant(h, { projectId, flowRef: "grant-simple", flowHash: hash });
+    const crash = (point: CrashPoint) => {
+      if (point === "K9_AFTER_JUDGEMENT") throw new Error("interrupted");
+    };
+    await expect(startUnderGrant(h, { runId: "ui-err", grantId: grant.grantId, flowRef: "grant-simple",
+      runOptions: { adapter: recordingAdapter([]), onCrashPoint: crash } })).rejects.toThrow(/interrupted/);
+    const stream = readFlowCardStream(projectId, "ui-err", { dataRoot: h.dataRoot })!;
+    expect(stream.activeDecision).toBeFalsy();
+
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({ ok: false, error: "Grant revoked." }), { status: 409 }));
+    vi.stubGlobal("fetch", fetchMock);
+    await act(async () => root.render(<FlowCardStream stream={{ ...stream, runStatus: "stopped" }} />));
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="flow-grant-resume"]')!.click());
+    expect(container.querySelector('[data-testid="flow-grant-resume-error"]')?.textContent).toBe("Grant revoked.");
+
+    fetchMock.mockImplementation(async () => { throw new TypeError("network down"); });
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="flow-grant-resume"]')!.click());
+    expect(container.querySelector('[data-testid="flow-grant-resume-error"]')?.textContent).toBe("Could not resume the run.");
+  });
 });
