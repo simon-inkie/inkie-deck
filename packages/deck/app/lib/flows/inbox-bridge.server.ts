@@ -188,6 +188,23 @@ function findCardsForHandoff(
 }
 
 /**
+ * Slice 6 (PR fix 3): mark the latest card for `handoffId` answered with `choiceKey`, after the
+ * answer was accepted elsewhere (the flow stream). Uses the inbox's own answerCard, which is
+ * idempotent for an already answered card. A missing card is not an error.
+ */
+export async function markDecisionCardAnswered(
+  target: InboxBridgeTarget,
+  handoffId: string,
+  choiceKey: string,
+): Promise<void> {
+  const repo = getRepo(target);
+  const blocks = await repo.readBlocks(target.agentName, target.participantName);
+  const latest = findCardsForHandoff(blocks, handoffId).at(-1);
+  if (!latest?.block.card) return;
+  await repo.answerCard(target.agentName, target.participantName, latest.block.card.decisionId, choiceKey);
+}
+
+/**
  * Count how many emitted cards for `handoffId` were answered with a key outside `validOptionKeys`.
  */
 export async function countInvalidAnsweredDecisionCards(

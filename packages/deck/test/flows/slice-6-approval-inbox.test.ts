@@ -6,7 +6,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import YAML from "yaml";
 import { loadRunState } from "../../app/lib/flows/load-run.server.js";
-import { resolveFlowsInboxTarget } from "../../app/lib/flows/ui-actions.server.js";
+import { decideFlowFromUi, resolveFlowsInboxTarget } from "../../app/lib/flows/ui-actions.server.js";
+import { OperatorVerificationError } from "../../app/lib/flows/operator-identity.server.js";
 import { mcUser } from "../../app/lib/instance.server.js";
 import { action as threadAction } from "~/routes/threads.$agent";
 import {
@@ -16,6 +17,7 @@ import {
   setupGrantHarness,
   simpleGrantFlow,
   startUnderGrant,
+  verifiedOperator,
   writeCatalogueFlow,
   type GrantHarness,
 } from "./slice-6-approval-fixture.js";
@@ -139,5 +141,23 @@ describe("slice 6 grant gate cards answered from the inbox", { timeout: 60_000 }
     const env = { INBOX_ROOT: h.inboxRoot } as NodeJS.ProcessEnv;
     expect(resolveFlowsInboxTarget(env)!.participantName).toBe(mcUser(env));
     expect(resolveFlowsInboxTarget({ ...env, MC_USER: "someone" })!.participantName).toBe("someone");
+  });
+
+  it("PR fix 3: an accepted answer from the stream settles the inbox card; a refusal leaves it open", async () => {
+    const hash = writeCatalogueFlow(h, "grant-gated", gatedFlow);
+    const grant = createGrant(h, { projectId, flowRef: "grant-gated", flowHash: hash });
+    await expect(startUnderGrant(h, { runId: "stream", grantId: grant.grantId, flowRef: "grant-gated" }))
+      .resolves.toMatchObject({ finalStatus: "waiting_decision" });
+    const handoffId = loadRunState(projectId, "stream", { dataRoot: h.dataRoot }).state.activeHandoff!.handoffId;
+    const decide = (operator: unknown) => decideFlowFromUi({
+      projectId, runId: "stream", handoffId, choiceKey: "go", dataRoot: h.dataRoot, inbox: h.inbox, operator,
+    });
+
+    await expect(decide({ actorId: "operator-1" })).rejects.toBeInstanceOf(OperatorVerificationError);
+    expect((await gateCard(handoffId)).card?.answered).toBeFalsy();
+
+    const operator = verifiedOperator(h, "grant_gate_answer", { projectId, runId: "stream", handoffId, choiceKey: "go" });
+    await expect(decide(operator)).resolves.toMatchObject({ finalStatus: "finished" });
+    expect((await gateCard(handoffId)).card?.answered).toBe("go");
   });
 });

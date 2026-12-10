@@ -25,7 +25,7 @@ import {
   type FlowLibraryOptions,
 } from "./library.server.js";
 import { collectPlanningDecisions } from "./decisions.js";
-import type { InboxBridgeTarget } from "./inbox-bridge.server.js";
+import { markDecisionCardAnswered, type InboxBridgeTarget } from "./inbox-bridge.server.js";
 import { loadRunState } from "./load-run.server.js";
 import YAML from "yaml";
 import { mcUser } from "../instance.server.js";
@@ -762,7 +762,18 @@ export async function decideFlowFromUi(
   if (grantRun) {
     const inbox = params.inbox ?? resolveFlowsInboxTarget();
     if (!inbox) throw new InvalidFlowUiActionError("A run under standing approval needs the flows inbox (set INBOX_ROOT).");
-    return await runFlow(projectId, runId, {
+    // An accepted answer settles the gate's inbox card once, so it does not stay open in the inbox
+    // after the stream (or the inbox itself) answered it. Never on a refusal. A failed card write
+    // does not hold back the run; it is reported after the run step returns.
+    let cardError: unknown;
+    if (result.accepted) {
+      try {
+        await markDecisionCardAnswered(inbox, handoffId, choiceKey);
+      } catch (err) {
+        cardError = err;
+      }
+    }
+    const resumed = await runFlow(projectId, runId, {
       ...(params.runOptions ?? {}),
       ...(params.dataRoot !== undefined ? { dataRoot: params.dataRoot } : {}),
       ...(params.stepTimeoutMs !== undefined ? { stepTimeoutMs: params.stepTimeoutMs } : {}),
@@ -770,6 +781,8 @@ export async function decideFlowFromUi(
       ...(params.worktreeRoot ? { worktreeRoot: params.worktreeRoot } : {}),
       inbox,
     });
+    if (cardError !== undefined) throw cardError;
+    return resumed;
   }
   return startFlowFromUi(params);
 }
@@ -854,7 +867,7 @@ export async function answerGrantGateCardFromInbox(params: {
   const settledAnswer = loadRunState(projectId, runId, { dataRoot: params.dataRoot }).events.some((e) =>
     e.type === "handoff_returned" && e.data.handoffId === handoffId
     && e.data.resolution === "answered" && e.data.choiceKey === choiceKey);
+  // The accepted decide above already marked the gate's card answered.
   if (!settledAnswer) throw new FlowDecisionConflictError();
-  await params.repo.answerCard(params.agentName, params.participantName, params.decisionId, choiceKey);
   return { settled: true, projectId, runId };
 }
