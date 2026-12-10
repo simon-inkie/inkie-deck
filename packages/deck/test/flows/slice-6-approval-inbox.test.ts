@@ -6,6 +6,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import YAML from "yaml";
 import { loadRunState } from "../../app/lib/flows/load-run.server.js";
+import { resolveFlowsInboxTarget } from "../../app/lib/flows/ui-actions.server.js";
+import { mcUser } from "../../app/lib/instance.server.js";
 import { action as threadAction } from "~/routes/threads.$agent";
 import {
   createGrant,
@@ -131,5 +133,11 @@ describe("slice 6 grant gate cards answered from the inbox", { timeout: 60_000 }
     expect(after.events.some((e) => e.type === "handoff_returned" && e.data.resolution === "answered")).toBe(false);
     expect(after.events.some((e) => e.type === "handoff_returned" && e.data.resolution === "expired")).toBe(true);
     expect(after.state.status).toBe("stopped");
+  });
+
+  it("PR fix 2: the flows inbox target uses the Deck participant, including when MC_USER is unset", () => {
+    const env = { INBOX_ROOT: h.inboxRoot } as NodeJS.ProcessEnv;
+    expect(resolveFlowsInboxTarget(env)!.participantName).toBe(mcUser(env));
+    expect(resolveFlowsInboxTarget({ ...env, MC_USER: "someone" })!.participantName).toBe("someone");
   });
 });

@@ -28,6 +28,7 @@ import { collectPlanningDecisions } from "./decisions.js";
 import type { InboxBridgeTarget } from "./inbox-bridge.server.js";
 import { loadRunState } from "./load-run.server.js";
 import YAML from "yaml";
+import { mcUser } from "../instance.server.js";
 import type { AppLoadContext } from "react-router";
 import type { InboxRepository } from "../inbox.server.js";
 import {
@@ -579,7 +580,8 @@ export function resolveFlowsInboxTarget(env: NodeJS.ProcessEnv = process.env): I
   const inboxRoot = env["INBOX_ROOT"]?.trim();
   if (!inboxRoot) return undefined;
   const agentName = env["FLOWS_INBOX_AGENT"]?.trim() || "flows";
-  const participantName = env["MC_USER"]?.trim() || "operator";
+  // The same participant the Deck thread view reads and answers as, so the card lands in its file.
+  const participantName = mcUser(env);
   return { inboxRoot, agentName, participantName };
 }
 
