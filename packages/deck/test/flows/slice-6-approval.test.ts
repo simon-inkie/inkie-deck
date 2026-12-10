@@ -376,6 +376,20 @@ describe("slice 6 standing approval: grants, ledger, identity, start, budget", {
       fs.writeFileSync(path.join(proc, "7", "stat"), "7 (proc 7) S 1 0 0");
       expect(classify(tuple)).toBe("not_runtime");
 
+      // An ancestor whose environment is unreadable (EACCES): a verified other-user owner is an
+      // ownership boundary; an unreadable same-user or unverifiable ancestor still fails closed.
+      if (process.getuid?.() !== 0) {
+        const uid = process.getuid!();
+        fs.chmodSync(path.join(proc, "1", "environ"), 0o000);
+        fs.writeFileSync(path.join(proc, "1", "status"), "Name:\tinit\nUid:\t0\t0\t0\t0\n");
+        expect(createProcRuntimeProbe({ procRoot: proc, serverUid: uid }).classify(req, tuple as never)).toBe("not_runtime");
+        fs.writeFileSync(path.join(proc, "1", "status"), `Name:\tinit\nUid:\t${uid}\t${uid}\t${uid}\t${uid}\n`);
+        expect(createProcRuntimeProbe({ procRoot: proc, serverUid: uid }).classify(req, tuple as never)).toBe("unknown");
+        fs.rmSync(path.join(proc, "1", "status"));
+        expect(createProcRuntimeProbe({ procRoot: proc, serverUid: uid }).classify(req, tuple as never)).toBe("unknown");
+        fs.chmodSync(path.join(proc, "1", "environ"), 0o644);
+      }
+
       // A socket held by two processes is classified by both; a second unique-tuple row is ambiguous.
       fs.mkdirSync(path.join(proc, "60", "fd"), { recursive: true });
       fs.writeFileSync(path.join(proc, "60", "environ"), "DECK_PTY_SESSION_ID=xyz\0");

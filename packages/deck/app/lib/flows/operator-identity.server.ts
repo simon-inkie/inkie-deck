@@ -308,15 +308,36 @@ function decodeProcEndpoint(col: string | undefined): { address: string; port: n
  * socket, no owner, an unreadable or unparseable ancestor, or an ancestry walk that does not
  * reach init) is `unknown`, which the boundary refuses.
  */
-export function createProcRuntimeProbe(options?: { procRoot?: string; markers?: readonly string[] }): RuntimeCallerProbe {
+export function createProcRuntimeProbe(options?: {
+  procRoot?: string;
+  markers?: readonly string[];
+  /** The server's own uid (defaults to the process uid); only same-user processes can be runtimes. */
+  serverUid?: number;
+}): RuntimeCallerProbe {
   const procRoot = options?.procRoot ?? "/proc";
   const markers = options?.markers ?? DECK_RUNTIME_ENV_MARKERS;
+  const serverUid = options?.serverUid ?? process.getuid?.();
+
+  /** The real uid from /proc/<pid>/status (readable for every process), or undefined. */
+  const ownerUid = (pid: string): number | undefined => {
+    const status = readProc(path.join(procRoot, pid, "status"));
+    const match = status ? /^Uid:\s+(\d+)/m.exec(status) : null;
+    return match ? Number(match[1]) : undefined;
+  };
 
   const classifyPid = (start: string): RuntimeCallerVerdict => {
     let pid = start;
     for (let depth = 0; depth < 64; depth++) {
       const environ = readProc(path.join(procRoot, pid, "environ"));
-      if (environ === undefined) return "unknown";
+      if (environ === undefined) {
+        // An ancestor owned by another user (for example a privileged session manager) has an
+        // unreadable environment. A verified ownership boundary ends the walk: Deck launches its
+        // runtimes as the server's own user, so the marker can only sit below that boundary.
+        // An unreadable same-user (or unverifiable) ancestor still fails closed.
+        const uid = ownerUid(pid);
+        if (serverUid !== undefined && uid !== undefined && uid !== serverUid) return "not_runtime";
+        return "unknown";
+      }
       if (environ.split("\0").some((entry) => markers.some((m) => entry.startsWith(`${m}=`)))) return "deck_runtime";
       const stat = readProc(path.join(procRoot, pid, "stat"));
       const close = stat?.lastIndexOf(")") ?? -1;
