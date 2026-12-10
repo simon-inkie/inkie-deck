@@ -176,7 +176,7 @@ pnpm -C packages/deck exec vitest run test/flows/slice-6-judge.test.ts test/flow
 - Gaps: the dev server load context carries no peer port, and the runtime
   probe reads `/proc` (Linux only), so grant operations are refused on the
   dev server and on macOS or Windows; only `DECK_PTY_SESSION_ID`
-  marks a Deck runtime (ACP-launched runtimes are not yet marked); runtime
+  marks a Deck runtime (PTY and ACP launches both set it); runtime
   permission requests are unchanged; a revocation that commits between the
   pre-retention check and the retaining commit is caught at the next
   dispatch, not before retention. `type: flow` steps do not validate today,
@@ -217,3 +217,12 @@ pnpm -C packages/deck exec vitest run test/flows/slice-6-judge.test.ts test/flow
 ### 2026-12-09: G3/G4 revocation guarantee narrowed (maintainer decision, option A)
 
 - Review passes 1 and 2 (R1-3, R2-5, R2-6) showed the runner cannot make a file write, receipt or Git branch atomic with a ledger commit. G3 and G4 now promise grant-checked ledger appends rather than atomic publication. Before the stop, worktree recovery and `purgeRun` clear staging; a post-stop crash needs manual Git cleanup. The branch is kept only after `step_result` commits, with best-effort rollback on revocation. Test (c) is pending and needs R1-4 workspace wiring. R2-4 (revocation during a judge attempt) stays ticketed. Wording corrected after review pass 3 (R3-1, R3-2, R3-3).
+
+### 2026-12-10: Part 2 PR review fixes (six rows)
+
+- Runtime probe: an ancestor whose environment is unreadable ends the walk as `not_runtime` only when `/proc/<pid>/status` shows a different owner uid than the server (a verified ownership boundary). An unreadable same-user or unverifiable ancestor still fails closed. EACCES fixture in the tuple probe test.
+- Grant cards are addressed to `mcUser(env)`, the participant the thread view uses, including when `MC_USER` is unset.
+- An accepted decide on a grant run marks the gate's latest inbox card answered once; a refusal leaves it open. The inbox Answer path relies on the same call. Not handled: a crash between the durable answer and the card write (to be ticketed).
+- Resume is offered for grant runs in `waiting_decision`. It is the existing identical start retry, which writes the card only if missing. No delivery state was added, so the stream cannot tell a delivered card from a missing one and offers Resume for every waiting grant run; a retry with the card present is a no-op.
+- Resume errors render beside the Resume button, visible without an active decision.
+- The in-transaction grant check reads the server clock itself; the event `at` no longer decides expiry. Event timestamps are unchanged. No existing test relied on injecting `at` for expiry: the G4 expiry test waits in real time and G11 fakes `Date`, both of which still refuse.
