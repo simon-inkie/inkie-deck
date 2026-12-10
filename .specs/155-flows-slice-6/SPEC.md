@@ -220,7 +220,7 @@ pnpm -C packages/deck exec vitest run test/flows/slice-6-judge.test.ts test/flow
 
 ### 2026-12-10: Part 2 PR review fixes (six rows)
 
-- Runtime probe: an ancestor whose environment is unreadable ends the walk as `not_runtime` only when `/proc/<pid>/status` shows a different owner uid than the server (a verified ownership boundary). An unreadable same-user or unverifiable ancestor still fails closed. EACCES fixture in the tuple probe test.
+- Runtime probe: a process whose environment is unreadable and whose `/proc/<pid>/status` shows a different owner uid than the server skips only its marker check; the walk continues through its stat, so a marked ancestor above it (a runtime's `sudo` child) is still a runtime, and reaching init gives `not_runtime`. An unreadable same-user or unverifiable process, or an unreadable stat, still fails closed. EACCES fixtures in the tuple probe test. (A first version stopped the walk at the foreign process, which accepted a runtime's `sudo` child; corrected in a follow-up commit.)
 - Grant cards are addressed to `mcUser(env)`, the participant the thread view uses, including when `MC_USER` is unset.
 - An accepted decide on a grant run marks the gate's latest inbox card answered once; a refusal leaves it open. The inbox Answer path relies on the same call. Not handled: a crash between the durable answer and the card write (to be ticketed).
 - Resume is offered for grant runs in `waiting_decision`. It is the existing identical start retry, which writes the card only if missing. No delivery state was added, so the stream cannot tell a delivered card from a missing one and offers Resume for every waiting grant run; a retry with the card present is a no-op.

@@ -376,10 +376,19 @@ describe("slice 6 standing approval: grants, ledger, identity, start, budget", {
       fs.writeFileSync(path.join(proc, "7", "stat"), "7 (proc 7) S 1 0 0");
       expect(classify(tuple)).toBe("not_runtime");
 
-      // An ancestor whose environment is unreadable (EACCES): a verified other-user owner is an
-      // ownership boundary; an unreadable same-user or unverifiable ancestor still fails closed.
+      // A process whose environment is unreadable (EACCES): a verified other-user owner skips only
+      // its marker check and the walk continues through its stat (here init, readable to 0); an
+      // unreadable same-user or unverifiable process still fails closed.
       if (process.getuid?.() !== 0) {
         const uid = process.getuid!();
+        // A foreign unreadable child (for example `sudo curl`) of a marked runtime is still a runtime.
+        fs.writeFileSync(path.join(proc, "7", "environ"), "HOME=/home/x\0DECK_PTY_SESSION_ID=abc\0");
+        fs.chmodSync(path.join(proc, "42", "environ"), 0o000);
+        fs.writeFileSync(path.join(proc, "42", "status"), "Name:\tcurl\nUid:\t0\t0\t0\t0\n");
+        expect(createProcRuntimeProbe({ procRoot: proc, serverUid: uid }).classify(req, tuple as never)).toBe("deck_runtime");
+        fs.chmodSync(path.join(proc, "42", "environ"), 0o644);
+        fs.rmSync(path.join(proc, "42", "status"));
+        fs.writeFileSync(path.join(proc, "7", "environ"), "HOME=/home/x\0");
         fs.chmodSync(path.join(proc, "1", "environ"), 0o000);
         fs.writeFileSync(path.join(proc, "1", "status"), "Name:\tinit\nUid:\t0\t0\t0\t0\n");
         expect(createProcRuntimeProbe({ procRoot: proc, serverUid: uid }).classify(req, tuple as never)).toBe("not_runtime");

@@ -330,15 +330,16 @@ export function createProcRuntimeProbe(options?: {
     for (let depth = 0; depth < 64; depth++) {
       const environ = readProc(path.join(procRoot, pid, "environ"));
       if (environ === undefined) {
-        // An ancestor owned by another user (for example a privileged session manager) has an
-        // unreadable environment. A verified ownership boundary ends the walk: Deck launches its
-        // runtimes as the server's own user, so the marker can only sit below that boundary.
-        // An unreadable same-user (or unverifiable) ancestor still fails closed.
+        // A process owned by another user (a privileged session manager, or a `sudo` child of a
+        // runtime) has an unreadable environment. Deck launches runtimes as the server's own user,
+        // so a verified foreign owner cannot carry the marker itself: skip only its marker check
+        // and keep walking, so a marked ancestor above it is still found. An unreadable same-user
+        // or unverifiable process fails closed.
         const uid = ownerUid(pid);
-        if (serverUid !== undefined && uid !== undefined && uid !== serverUid) return "not_runtime";
-        return "unknown";
+        if (serverUid === undefined || uid === undefined || uid === serverUid) return "unknown";
+      } else if (environ.split("\0").some((entry) => markers.some((m) => entry.startsWith(`${m}=`)))) {
+        return "deck_runtime";
       }
-      if (environ.split("\0").some((entry) => markers.some((m) => entry.startsWith(`${m}=`)))) return "deck_runtime";
       const stat = readProc(path.join(procRoot, pid, "stat"));
       const close = stat?.lastIndexOf(")") ?? -1;
       const parent = stat && close >= 0 ? stat.slice(close + 2).split(" ")[1] : undefined;
