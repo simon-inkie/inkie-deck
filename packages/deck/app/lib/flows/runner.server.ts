@@ -1556,6 +1556,13 @@ export async function runFlow(
 
     // 2b. Handle waiting_decision (Slice 1a unknown/artefact_missing vs Slice 2 handoff/inbox bridge)
     if (state.status === "waiting_decision") {
+      // Slice 6 G4: a waiting grant run whose grant no longer covers it is refused before anything
+      // is written (no ledger event, no inbox card), so Resume cannot report success under a revoked
+      // or expired grant. It cannot be stopped here: run_finished is barred while a gate is open.
+      if (grantBinding) {
+        const refusal = store.checkGrantForRun(runId, nowIso());
+        if (refusal) throw new FlowGrantRefusedError(refusal);
+      }
       const hasUnknownOutcome = events.some((e) => e.type === "step_outcome_unknown");
       if (hasUnknownOutcome || state.activeDecision?.reasonCode === "artefact_missing") {
         store.checkpointPassive();

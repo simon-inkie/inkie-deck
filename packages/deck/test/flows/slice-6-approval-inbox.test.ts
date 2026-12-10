@@ -10,6 +10,7 @@ import YAML from "yaml";
 import { loadRunState } from "../../app/lib/flows/load-run.server.js";
 import { readFlowCardStream } from "../../app/lib/flows/reader.server.js";
 import type { CrashPoint } from "../../app/lib/flows/runner.server.js";
+import { openFlowsGrantStore } from "../../app/lib/flows/store.server.js";
 import { decideFlowFromUi, resolveFlowsInboxTarget } from "../../app/lib/flows/ui-actions.server.js";
 import { OperatorVerificationError } from "../../app/lib/flows/operator-identity.server.js";
 import { mcUser } from "../../app/lib/instance.server.js";
@@ -204,5 +205,34 @@ describe("slice 6 grant gate cards answered from the inbox", { timeout: 60_000 }
     expect(loadRunState(projectId, "elsewhere", { dataRoot: h.dataRoot }).state.status).toBe("finished");
     const other = await h.repo.readBlocks("other", h.inbox.participantName);
     expect(other.find((b) => b.card?.decisionId === handoffId)?.card?.answered).toBe("go");
+  });
+
+  it("F2: Resume on a waiting run under a revoked or expired grant is refused and writes nothing", async () => {
+    const hash = writeCatalogueFlow(h, "grant-gated", gatedFlow);
+    const revoked = createGrant(h, { projectId, flowRef: "grant-gated", flowHash: hash });
+    const expiring = createGrant(h, { projectId, flowRef: "grant-gated", flowHash: hash,
+      expiresAt: new Date(Date.now() + 60_000).toISOString() });
+    for (const [runId, grant] of [["dead-revoked", revoked], ["dead-expired", expiring]] as const) {
+      await expect(startUnderGrant(h, { runId, grantId: grant.grantId, flowRef: "grant-gated" }))
+        .resolves.toMatchObject({ finalStatus: "waiting_decision" });
+    }
+    const grants = openFlowsGrantStore(projectId, { dataRoot: h.dataRoot });
+    try {
+      grants.revokeGrant(revoked.grantId);
+    } finally {
+      grants.close();
+    }
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 120_000 });
+    const cards = async () => (await h.repo.readBlocks(h.inbox.agentName, h.inbox.participantName)).length;
+    for (const [runId, grant, reason] of [["dead-revoked", revoked, "revoked"], ["dead-expired", expiring, "expired"]] as const) {
+      const before = loadRunState(projectId, runId, { dataRoot: h.dataRoot }).events.length;
+      const cardsBefore = await cards();
+      await expect(startUnderGrant(h, { runId, grantId: grant.grantId, flowRef: "grant-gated" }))
+        .rejects.toMatchObject({ reason });
+      const after = loadRunState(projectId, runId, { dataRoot: h.dataRoot });
+      expect(after.events).toHaveLength(before);
+      expect(after.state.status).toBe("waiting_decision");
+      expect(await cards()).toBe(cardsBefore);
+    }
   });
 });
